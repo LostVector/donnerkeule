@@ -15,17 +15,15 @@
 #include "rx_active_poll.h"
 
 #define TBV_NATIVE_RING_SIZE 1024
-/* Apple-originated bursts can exhaust a 256-entry RX ring before credits
- * recycle. 1024 entries passed checked Mac-to-Linux UC bursts beyond one full
- * ring while keeping per-direction buffer cost modest.
- */
-#define TBV_APPLE_RING_SIZE 1024
 #define TBV_DATA_FRAME_SIZE SZ_4K
 #define TBV_CONTROL_FRAME_SIZE 256
 #define TBV_CONTROL_QUEUE_MULTIPLIER 4
 #define TBV_DATA_CREDIT_CONTROL_RESERVE 256
 #define TBV_DATA_TX_MAX_INFLIGHT 32
 #define TBV_NATIVE_DATA_TX_MAX_INFLIGHT 128
+#define TBV_TX_SCHEDULE_BATCH 64u
+#define TBV_TX_COMPLETE_BATCH 64u
+#define TBV_TX_DONE_BATCH_GROUPS 16u
 #define TBV_TX_POLL_DELAY_MS 1
 #define TBV_RX_SUPP_POLL_DELAY_MS 1
 #define TBV_RX_SUPP_POLL_WINDOW_MS 16
@@ -36,7 +34,6 @@
  * qps=4/TX-depth=128/64 KiB without reporting a false SQ-full error.
  */
 #define TBV_DATA_QUEUE_MULTIPLIER 64
-#define TBV_DATA_PACKET_POOL_LIMIT 1024
 
 /* Native RX uses the supported masked-interrupt polling contract. Exactly one
  * delayed work item owns live RX callbacks. Periodic progress is optional and
@@ -171,9 +168,11 @@ extern int tb_ring_throttling(struct tb_ring *ring,
 			      unsigned int interval_nsec);
 
 static uint nhi_interrupt_throttle_ns;
+#ifdef TBV_DEV_PARAMS
 module_param(nhi_interrupt_throttle_ns, uint, 0644);
 MODULE_PARM_DESC(nhi_interrupt_throttle_ns,
 		 "NHI interrupt throttling interval for TBV data rings in ns; 0 disables ring throttling");
+#endif
 
 static tbv_ring_throttling_fn tbv_ring_throttling;
 
@@ -195,37 +194,11 @@ void tbv_path_exit_optional_symbols(void)
 	tbv_ring_throttling = NULL;
 }
 
-static bool apple_tx_raw_mode;
-module_param(apple_tx_raw_mode, bool, 0644);
-MODULE_PARM_DESC(apple_tx_raw_mode,
-		 "Use RAW descriptors for Apple-compatible TX rings; default keeps FRAME descriptors");
-
-static bool apple_tx_e2e;
-module_param(apple_tx_e2e, bool, 0644);
-MODULE_PARM_DESC(apple_tx_e2e,
-		 "Enable E2E flow control on Apple-compatible TX rings");
-
-static bool apple_rx_raw_mode;
-module_param(apple_rx_raw_mode, bool, 0644);
-MODULE_PARM_DESC(apple_rx_raw_mode,
-		 "Compatibility no-op: Apple RAW RX is disabled because raw descriptor boundaries are not yet message-safe");
-
 static uint native_tx_max_inflight = TBV_NATIVE_DATA_TX_MAX_INFLIGHT;
 module_param(native_tx_max_inflight, uint, 0644);
 MODULE_PARM_DESC(native_tx_max_inflight,
 		 "Maximum native data TX descriptors posted per path before waiting for completions (default 128); 0 disables native throttling");
 
-struct tbv_data_frame {
-	struct ring_frame frame;
-	struct tbv_path *path;
-	struct list_head free_node;
-	void *buf;
-	dma_addr_t dma;
-	struct tbv_tx_packet *packet;
-	tbv_path_tx_done_fn done;
-	void *done_ctx;
-	bool tx;
-};
 
 struct tbv_tx_packet {
 	struct list_head node;
@@ -274,20 +247,12 @@ static u32 tbv_path_tx_inflight_limit(const struct tbv_path *path)
 {
 	u32 limit = TBV_DATA_TX_MAX_INFLIGHT;
 
-	if (path->rail && path->rail->peer &&
-	    path->rail->peer->backend == TBV_BACKEND_NATIVE)
+	if (path->rail && path->rail->peer)
 		limit = READ_ONCE(native_tx_max_inflight);
 	if (!limit)
 		return 0;
 
 	return clamp_t(u32, limit, 1, path->cfg.tx_ring_size);
-}
-
-static u32 tbv_path_data_packet_count(const struct tbv_path *path)
-{
-	u32 count = path->cfg.tx_ring_size * TBV_DATA_QUEUE_MULTIPLIER;
-
-	return min_t(u32, count, TBV_DATA_PACKET_POOL_LIMIT);
 }
 
 static u32 tbv_path_tx_control_frame_reserve(const struct tbv_path *path)
@@ -330,13 +295,75 @@ static int tbv_path_configure_ring_throttling(struct tbv_path *path)
 	return 0;
 }
 
+static struct tb_ring *tbv_hw_ring_alloc_tx(struct tb_nhi *nhi, int hop,
+					    int size, unsigned int flags)
+{
+	return tb_ring_alloc_tx(nhi, hop, size, flags);
+}
+
+static struct tb_ring *
+tbv_hw_ring_alloc_rx(struct tb_nhi *nhi, int hop, int size, unsigned int flags,
+		     int e2e_tx_hop, u16 sof_mask, u16 eof_mask,
+		     void (*start_poll)(void *), void *poll_data)
+{
+	return tb_ring_alloc_rx(nhi, hop, size, flags, e2e_tx_hop, sof_mask,
+				eof_mask, start_poll, poll_data);
+}
+
+static void tbv_hw_ring_free(struct tb_ring *ring)
+{
+	tb_ring_free(ring);
+}
+
+static void tbv_hw_ring_start(struct tb_ring *ring)
+{
+	tb_ring_start(ring);
+}
+
+static void tbv_hw_ring_stop(struct tb_ring *ring)
+{
+	tb_ring_stop(ring);
+}
+
+static int tbv_hw_ring_tx(struct tb_ring *ring, struct ring_frame *frame)
+{
+	return tb_ring_tx(ring, frame);
+}
+
+static int tbv_hw_ring_rx(struct tb_ring *ring, struct ring_frame *frame)
+{
+	return tb_ring_rx(ring, frame);
+}
+
+static struct ring_frame *tbv_hw_ring_poll(struct tb_ring *ring)
+{
+	return tb_ring_poll(ring);
+}
+
+static struct device *tbv_hw_ring_dma_device(struct tb_ring *ring)
+{
+	return tb_ring_dma_device(ring);
+}
+
+const struct tbv_ring_ops tbv_hw_ring_ops = {
+	.alloc_tx = tbv_hw_ring_alloc_tx,
+	.alloc_rx = tbv_hw_ring_alloc_rx,
+	.free = tbv_hw_ring_free,
+	.start = tbv_hw_ring_start,
+	.stop = tbv_hw_ring_stop,
+	.tx = tbv_hw_ring_tx,
+	.rx = tbv_hw_ring_rx,
+	.poll = tbv_hw_ring_poll,
+	.dma_device = tbv_hw_ring_dma_device,
+};
+
 static void tbv_path_tx_packet_release(struct tbv_tx_packet *packet, int status)
 {
 	struct tbv_path *path = packet->path;
 	unsigned long flags;
 
 	if (packet->zcopy && packet->unmap_dma) {
-		struct device *dma_dev = tb_ring_dma_device(path->tx_ring);
+		struct device *dma_dev = path->ring_ops->dma_device(path->tx_ring);
 
 		if (tbv_dma_device_ready(dma_dev))
 			dma_unmap_page(dma_dev, packet->dma, packet->len,
@@ -362,13 +389,6 @@ static void tbv_path_tx_packet_release(struct tbv_tx_packet *packet, int status)
 		return;
 	}
 
-	if (!packet->control && packet->pooled) {
-		spin_lock_irqsave(&path->tx_lock, flags);
-		list_add_tail(&packet->node, &path->tx_data_free);
-		spin_unlock_irqrestore(&path->tx_lock, flags);
-		return;
-	}
-
 	if (!packet->control) {
 		kfree(packet->buf);
 		kfree(packet);
@@ -391,15 +411,7 @@ static void tbv_path_rx_supp_poll_work(struct work_struct *work);
 
 static bool tbv_path_progress_poll_enabled(const struct tbv_path *path)
 {
-	if (!path->rail || !path->rail->peer)
-		return false;
-
-	/*
-	 * Apple FA57 has no transport-level ACK. Early local TX polling can open
-	 * the verbs SQ window before macOS has consumed the previous SEND group.
-	 * Use normal NHI TX callbacks for Apple and reserve polling for native.
-	 */
-	return path->rail->peer->backend == TBV_BACKEND_NATIVE;
+	return path->rail && path->rail->peer;
 }
 
 static void tbv_path_queue_delayed_work(struct tbv_path *path,
@@ -622,6 +634,8 @@ tbv_native_data_valid_path_credit(const struct tbv_native_data_header *hdr)
 static void tbv_path_count_raw_stream_locked(struct tbv_path *path,
 					     struct tbv_tx_packet *packet)
 {
+	lockdep_assert_held(&path->tx_lock);
+
 	if (packet->raw_stream_start) {
 		path->tx_raw_stream_active = true;
 		path->tx_raw_stream_owner = packet->owner_ctx;
@@ -666,64 +680,20 @@ static void tbv_path_finish_raw_stream_if_needed(struct tbv_path *path,
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 }
 
-bool tbv_path_apple_tx_raw_mode(void)
-{
-	return READ_ONCE(apple_tx_raw_mode);
-}
-
-bool tbv_path_apple_rx_raw_mode(void)
-{
-	if (READ_ONCE(apple_rx_raw_mode))
-		pr_warn_once("apple_rx_raw_mode is ignored: Apple RAW RX descriptor boundaries are not message-safe\n");
-	return false;
-}
-
-void tbv_path_default_config(enum tbv_backend_type backend,
-			     struct tbv_path_config *cfg)
+void tbv_path_default_config(struct tbv_path_config *cfg)
 {
 	memset(cfg, 0, sizeof(*cfg));
 	cfg->tx_hop = -1;
 	cfg->rx_hop = -1;
 	cfg->transmit_path = -1;
 	cfg->receive_path = -1;
-
-	switch (backend) {
-	case TBV_BACKEND_APPLE:
-		cfg->tx_ring_size = TBV_APPLE_RING_SIZE;
-		cfg->rx_ring_size = TBV_APPLE_RING_SIZE;
-		cfg->tx_flags = 0;
-		if (!tbv_path_apple_tx_raw_mode())
-			cfg->tx_flags |= RING_FLAG_FRAME;
-		if (READ_ONCE(apple_tx_e2e))
-			cfg->tx_flags |= RING_FLAG_E2E;
-		cfg->rx_flags = RING_FLAG_E2E;
-		if (!tbv_path_apple_rx_raw_mode())
-			cfg->rx_flags |= RING_FLAG_FRAME;
-		cfg->tx_hop = 2;
-		cfg->rx_hop = 2;
-		cfg->transmit_path = 9;
-		cfg->receive_path = 9;
-		if (tbv_path_apple_rx_raw_mode()) {
-			cfg->sof_mask = 0xffff;
-			cfg->eof_mask = 0xffff;
-		} else {
-			cfg->sof_mask = BIT(1);
-			cfg->eof_mask = BIT(2) | BIT(3);
-		}
-		cfg->e2e = true;
-		break;
-
-	case TBV_BACKEND_NATIVE:
-	default:
-		cfg->tx_ring_size = TBV_NATIVE_RING_SIZE;
-		cfg->rx_ring_size = TBV_NATIVE_RING_SIZE;
-		cfg->tx_flags = RING_FLAG_FRAME;
-		cfg->rx_flags = RING_FLAG_FRAME;
-		cfg->sof_mask = BIT(1);
-		cfg->eof_mask = BIT(2) | BIT(3);
-		cfg->e2e = false;
-		break;
-	}
+	cfg->tx_ring_size = TBV_NATIVE_RING_SIZE;
+	cfg->rx_ring_size = TBV_NATIVE_RING_SIZE;
+	cfg->tx_flags = RING_FLAG_FRAME;
+	cfg->rx_flags = RING_FLAG_FRAME;
+	cfg->sof_mask = BIT(1);
+	cfg->eof_mask = BIT(2) | BIT(3);
+	cfg->e2e = false;
 }
 
 void tbv_path_init(struct tbv_path *path,
@@ -733,15 +703,16 @@ void tbv_path_init(struct tbv_path *path,
 	path->state = TBV_PATH_NEW;
 	path->cfg = *cfg;
 	path->rail = rail;
+	path->ring_ops = &tbv_hw_ring_ops;
 	spin_lock_init(&path->build_lock);
 	INIT_LIST_HEAD(&path->build_jobs);
-	INIT_WORK(&path->build_work, tbv_ibdev_path_build_work);
+	INIT_DELAYED_WORK(&path->build_work, tbv_ibdev_path_build_work);
 	spin_lock_init(&path->tx_lock);
 	INIT_LIST_HEAD(&path->tx_free);
 	INIT_LIST_HEAD(&path->tx_control_free);
-	INIT_LIST_HEAD(&path->tx_data_free);
 	INIT_LIST_HEAD(&path->tx_control_queue);
 	INIT_LIST_HEAD(&path->tx_data_queue);
+	INIT_LIST_HEAD(&path->tx_zcopy_queue);
 	INIT_LIST_HEAD(&path->tx_zcopy_inflight);
 	INIT_DELAYED_WORK(&path->tx_poll_work, tbv_path_tx_poll_work);
 	spin_lock_init(&path->rx_progress_lock);
@@ -755,58 +726,275 @@ void tbv_path_init(struct tbv_path *path,
 	path->remote_transmit_path = -1;
 }
 
+struct tbv_tx_done_entry {
+	tbv_path_tx_done_batch_fn batch_fn;
+	tbv_path_tx_done_fn single_fn;
+	void *ctx;
+	u32 count;
+};
+
+struct tbv_tx_complete_batch {
+	struct list_head frames;
+	u32 count;
+	bool canceled;
+};
+
+static void tbv_tx_complete_batch_init(struct tbv_tx_complete_batch *batch,
+				       bool canceled)
+{
+	INIT_LIST_HEAD(&batch->frames);
+	batch->count = 0;
+	batch->canceled = canceled;
+}
+
+static bool tbv_tx_done_batch_add(struct tbv_tx_done_entry *entries,
+				  u32 *entry_count,
+				  tbv_path_tx_done_batch_fn batch_fn,
+				  tbv_path_tx_done_fn single_fn,
+				  void *ctx)
+{
+	u32 i;
+
+	if (batch_fn && ctx) {
+		for (i = 0; i < *entry_count; i++) {
+			if (entries[i].batch_fn == batch_fn &&
+			    entries[i].ctx == ctx) {
+				entries[i].count++;
+				return true;
+			}
+		}
+		if (*entry_count >= TBV_TX_DONE_BATCH_GROUPS)
+			return false;
+		entries[*entry_count] = (struct tbv_tx_done_entry){
+			.batch_fn = batch_fn,
+			.ctx = ctx,
+			.count = 1,
+		};
+		(*entry_count)++;
+		return true;
+	}
+	if (!single_fn)
+		return true;
+	if (*entry_count >= TBV_TX_DONE_BATCH_GROUPS)
+		return false;
+	entries[*entry_count] = (struct tbv_tx_done_entry){
+		.single_fn = single_fn,
+		.ctx = ctx,
+		.count = 1,
+	};
+	(*entry_count)++;
+	return true;
+}
+
+static bool tbv_path_maybe_wake_build_locked(struct tbv_path *path)
+{
+	u32 reserve;
+	u32 avail;
+	u32 threshold;
+
+	lockdep_assert_held(&path->tx_lock);
+	if (!path->tx_build_waiting)
+		return false;
+	if (path->state != TBV_PATH_TUNNEL_ENABLED) {
+		path->tx_build_waiting = false;
+		return true;
+	}
+	reserve = tbv_path_tx_control_frame_reserve(path);
+	avail = path->tx_free_count > reserve ?
+		path->tx_free_count - reserve : 0;
+	threshold = max_t(u32, path->tx_frame_count / 4, 1);
+	if (avail >= threshold ||
+	    (!path->tx_data_queued && !path->tx_claimed &&
+	     !atomic_read(&path->tx_inflight))) {
+		path->tx_build_waiting = false;
+		return true;
+	}
+	return false;
+}
+
+bool tbv_path_arm_build_wake(struct tbv_path *path, u32 needed)
+{
+	unsigned long flags;
+	u32 reserve;
+	u32 avail;
+	bool wait = false;
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	if (path->state == TBV_PATH_TUNNEL_ENABLED) {
+		reserve = tbv_path_tx_control_frame_reserve(path);
+		avail = path->tx_free_count > reserve ?
+			path->tx_free_count - reserve : 0;
+		if (avail < needed) {
+			path->tx_build_waiting = true;
+			wait = true;
+		}
+	}
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+	return wait;
+}
+
+static void tbv_path_tx_complete_flush(struct tbv_path *path,
+				       struct tbv_tx_complete_batch *batch)
+{
+	struct tbv_state *state = tbv_path_state(path);
+	int status = batch->canceled ? -ECANCELED : 0;
+	u32 total_completed = 0;
+	u32 total_data_ok = 0;
+	bool wake_build = false;
+	unsigned long flags;
+
+	if (!batch->count)
+		return;
+
+	while (!list_empty(&batch->frames)) {
+		struct tbv_tx_done_entry entries[TBV_TX_DONE_BATCH_GROUPS];
+		u32 entry_count = 0;
+		u32 chunk_frames = 0;
+		LIST_HEAD(packets);
+
+		spin_lock_irqsave(&path->tx_lock, flags);
+		while (!list_empty(&batch->frames)) {
+			struct tbv_data_frame *f =
+				list_first_entry(&batch->frames,
+						 struct tbv_data_frame,
+						 frame.list);
+			struct tbv_tx_packet *packet = f->packet;
+			tbv_path_tx_done_batch_fn done_batch = f->done_batch;
+			tbv_path_tx_done_fn done = f->done;
+			void *done_ctx = f->done_ctx;
+
+			if (!packet &&
+			    !tbv_tx_done_batch_add(entries, &entry_count,
+						   done_batch, done, done_ctx))
+				break;
+
+			list_del_init(&f->frame.list);
+			f->packet = NULL;
+			f->done = NULL;
+			f->done_batch = NULL;
+			f->done_ctx = NULL;
+			f->owner_ctx = NULL;
+			f->len = 0;
+			f->start_credit_group_frames = 0;
+			f->queued = false;
+			f->inflight = false;
+			f->frame.callback = NULL;
+			f->frame.size = 0;
+			f->frame.flags = 0;
+			f->frame.sof = 0;
+			f->frame.eof = 0;
+			list_add_tail(&f->node, &path->tx_free);
+			path->tx_free_count++;
+			chunk_frames++;
+			if (packet)
+				list_add_tail(&packet->node, &packets);
+			else if (!batch->canceled)
+				total_data_ok++;
+		}
+		if (chunk_frames) {
+			atomic_sub(chunk_frames, &path->tx_inflight);
+			wake_build |= tbv_path_maybe_wake_build_locked(path);
+		}
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+
+		total_completed += chunk_frames;
+		while (!list_empty(&packets)) {
+			struct tbv_tx_packet *packet =
+				list_first_entry(&packets,
+						 struct tbv_tx_packet, node);
+
+			list_del_init(&packet->node);
+			if (!batch->canceled) {
+				if (packet->control) {
+					u64 age_ms = packet->queued_jiffies ?
+						jiffies_to_msecs(
+							jiffies -
+							packet->queued_jiffies) :
+						0;
+
+					atomic64_inc(&path->control_tx_completed);
+					tbv_path_atomic64_max_ms(
+						&path->control_tx_queue_max_ms,
+						age_ms);
+				} else {
+					atomic64_inc(&path->data_tx_completed);
+				}
+			}
+			tbv_path_finish_raw_stream_if_needed(path, packet);
+			tbv_path_tx_packet_release(packet, status);
+		}
+		{
+			u32 i;
+
+			for (i = 0; i < entry_count; i++) {
+				if (entries[i].batch_fn)
+					entries[i].batch_fn(entries[i].ctx,
+							    entries[i].count,
+							    status);
+				else if (entries[i].single_fn)
+					entries[i].single_fn(entries[i].ctx,
+							     status);
+			}
+		}
+	}
+
+	if (state && total_completed) {
+		if (batch->canceled)
+			atomic64_add(total_completed, &state->data_tx_canceled);
+		else
+			atomic64_add(total_completed, &state->data_tx_completed);
+	}
+	if (total_data_ok)
+		atomic64_add(total_data_ok, &path->data_tx_completed);
+	batch->count = 0;
+
+	if (wake_build)
+		tbv_path_queue_delayed_work(path, &path->build_work, 0);
+	tbv_path_schedule_tx(path);
+}
+
+static void tbv_path_tx_complete_one(struct tb_ring *ring,
+				     struct ring_frame *frame,
+				     struct tbv_tx_complete_batch *batch)
+{
+	struct tbv_data_frame *f = container_of(frame, struct tbv_data_frame,
+						frame);
+	struct tbv_path *path = f->path;
+
+	dma_sync_single_for_cpu(path->ring_ops->dma_device(ring), f->dma,
+				TBV_DATA_FRAME_SIZE, DMA_TO_DEVICE);
+	list_add_tail(&f->frame.list, &batch->frames);
+	batch->count++;
+	if (batch->count >= TBV_TX_COMPLETE_BATCH)
+		tbv_path_tx_complete_flush(path, batch);
+}
+
 static void tbv_path_tx_complete(struct tb_ring *ring, struct ring_frame *frame,
 				 bool canceled)
 {
 	struct tbv_data_frame *f = container_of(frame, struct tbv_data_frame,
 						frame);
 	struct tbv_path *path = f->path;
-	struct tbv_tx_packet *packet;
-	struct tbv_state *state = tbv_path_state(path);
-	unsigned long flags;
+	struct tbv_tx_complete_batch batch;
 
-	dma_sync_single_for_cpu(tb_ring_dma_device(ring), f->dma,
-				TBV_DATA_FRAME_SIZE, DMA_TO_DEVICE);
-	spin_lock_irqsave(&path->tx_lock, flags);
-	packet = f->packet;
-	f->packet = NULL;
-	f->done = NULL;
-	f->done_ctx = NULL;
-	f->frame.callback = NULL;
-	f->frame.size = 0;
-	f->frame.flags = 0;
-	f->frame.sof = 0;
-	f->frame.eof = 0;
-	list_add_tail(&f->free_node, &path->tx_free);
-	spin_unlock_irqrestore(&path->tx_lock, flags);
+	tbv_tx_complete_batch_init(&batch, canceled);
+	tbv_path_tx_complete_one(ring, frame, &batch);
+	if (!canceled) {
+		u32 drained = 1;
+		struct ring_frame *next;
 
-		if (state) {
-			if (canceled)
-				atomic64_inc(&state->data_tx_canceled);
-			else
-				atomic64_inc(&state->data_tx_completed);
-		}
-		if (packet && !canceled) {
-			if (packet->control) {
-				u64 age_ms = packet->queued_jiffies ?
-					jiffies_to_msecs(jiffies -
-							 packet->queued_jiffies) : 0;
-
-				atomic64_inc(&path->control_tx_completed);
-				tbv_path_atomic64_max_ms(
-					&path->control_tx_queue_max_ms, age_ms);
-			} else {
-				atomic64_inc(&path->data_tx_completed);
+		while (drained < TBV_TX_COMPLETE_BATCH &&
+		       (next = path->ring_ops->poll(ring))) {
+			drained++;
+			if (next->callback == tbv_path_tx_complete) {
+				tbv_path_tx_complete_one(ring, next, &batch);
+			} else if (next->callback) {
+				tbv_path_tx_complete_flush(path, &batch);
+				next->callback(ring, next, false);
 			}
 		}
-	if (packet) {
-		tbv_path_finish_raw_stream_if_needed(path, packet);
-		tbv_path_tx_packet_release(packet,
-					   canceled ? -ECANCELED : 0);
 	}
-
-	atomic_dec(&path->tx_inflight);
-	tbv_path_schedule_tx(path);
+	tbv_path_tx_complete_flush(path, &batch);
 }
 
 static void tbv_path_tx_poll_work(struct work_struct *work)
@@ -814,6 +1002,7 @@ static void tbv_path_tx_poll_work(struct work_struct *work)
 	struct tbv_path *path = container_of(to_delayed_work(work),
 					     struct tbv_path, tx_poll_work);
 	struct tb_ring *ring = READ_ONCE(path->tx_ring);
+	struct tbv_tx_complete_batch batch;
 	struct ring_frame *frame;
 	u64 completed = 0;
 
@@ -821,11 +1010,17 @@ static void tbv_path_tx_poll_work(struct work_struct *work)
 		return;
 
 	atomic64_inc(&path->tx_poll_calls);
-	while ((frame = tb_ring_poll(ring))) {
-		if (frame->callback)
+	tbv_tx_complete_batch_init(&batch, false);
+	while ((frame = path->ring_ops->poll(ring))) {
+		if (frame->callback == tbv_path_tx_complete) {
+			tbv_path_tx_complete_one(ring, frame, &batch);
+		} else if (frame->callback) {
+			tbv_path_tx_complete_flush(path, &batch);
 			frame->callback(ring, frame, false);
+		}
 		completed++;
 	}
+	tbv_path_tx_complete_flush(path, &batch);
 	if (completed)
 		atomic64_add(completed, &path->tx_poll_completed);
 
@@ -847,7 +1042,7 @@ static void tbv_path_rx_supp_poll_work(struct work_struct *work)
 		return;
 
 	atomic64_inc(&path->rx_supp_poll_calls);
-	while ((frame = tb_ring_poll(ring))) {
+	while ((frame = path->ring_ops->poll(ring))) {
 		if (frame->callback)
 			frame->callback(ring, frame, false);
 		completed++;
@@ -972,8 +1167,6 @@ static u32 tbv_path_rx_note_seq(struct tbv_path *path, const void *buf)
 	u16 seq = v & TBV_NATIVE_DATA_PATH_SEQ_MASK;
 	u32 lost = 0;
 
-	if (!(v & TBV_NATIVE_DATA_PATH_SEQ_PRESENT))
-		return 0;
 	if (path->rx_data_seq_valid)
 		lost = (seq - path->rx_data_seq_next) &
 		       TBV_NATIVE_DATA_PATH_SEQ_MASK;
@@ -1016,7 +1209,7 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 	atomic64_inc(&path->data_rx_completed);
 	atomic64_add(len, &path->rx_bytes);
 
-	dma_sync_single_for_cpu(tb_ring_dma_device(ring), f->dma,
+	dma_sync_single_for_cpu(path->ring_ops->dma_device(ring), f->dma,
 				TBV_DATA_FRAME_SIZE, DMA_FROM_DEVICE);
 	/* Never parse, place or ACK bytes from a descriptor the NHI marked
 	 * corrupt. Do not derive credits from an untrusted header: the next
@@ -1058,11 +1251,7 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 		struct tbv_native_data_header hdr;
 		int ret;
 
-		if (path->rail && path->rail->peer &&
-		    path->rail->peer->backend == TBV_BACKEND_APPLE) {
-			tbv_ibdev_rx_apple_frame(state, path, f->buf, len,
-						 frame->sof, frame->eof);
-		} else if (was_raw_payload) {
+		if (was_raw_payload) {
 			return_rx_credits = 1;
 			tbv_path_rx_raw_payload(path, state, f->buf, len);
 		} else {
@@ -1154,7 +1343,7 @@ static int tbv_path_alloc_frames(struct tbv_path *path, bool tx)
 	u32 *count_out = tx ? &path->tx_frame_count : &path->rx_frame_count;
 	u32 count = tx ? path->cfg.tx_ring_size : path->cfg.rx_ring_size;
 	struct tb_ring *ring = tx ? path->tx_ring : path->rx_ring;
-	struct device *dma_dev = tb_ring_dma_device(ring);
+	struct device *dma_dev = path->ring_ops->dma_device(ring);
 	struct tbv_data_frame *frames;
 	int i;
 	int ret = -ENOMEM;
@@ -1175,7 +1364,7 @@ static int tbv_path_alloc_frames(struct tbv_path *path, bool tx)
 		f->path = path;
 		f->tx = tx;
 		INIT_LIST_HEAD(&f->frame.list);
-		INIT_LIST_HEAD(&f->free_node);
+		INIT_LIST_HEAD(&f->node);
 		f->buf = kmalloc(TBV_DATA_FRAME_SIZE, GFP_KERNEL);
 		if (!f->buf)
 			goto err;
@@ -1190,14 +1379,20 @@ static int tbv_path_alloc_frames(struct tbv_path *path, bool tx)
 		f->frame.buffer_phy = f->dma;
 		f->frame.size = 0;
 		if (tx)
-			list_add_tail(&f->free_node, &path->tx_free);
+			list_add_tail(&f->node, &path->tx_free);
 	}
 
 	*frames_out = frames;
 	*count_out = count;
+	if (tx)
+		path->tx_free_count = count;
 	return 0;
 
 err:
+	if (tx) {
+		INIT_LIST_HEAD(&path->tx_free);
+		path->tx_free_count = 0;
+	}
 	while (--i >= 0) {
 		struct tbv_data_frame *f = &frames[i];
 
@@ -1222,7 +1417,7 @@ static void tbv_path_free_frames(struct tbv_path *path, bool tx)
 	if (!frames || !ring)
 		return;
 
-	dma_dev = tb_ring_dma_device(ring);
+	dma_dev = path->ring_ops->dma_device(ring);
 	if (!tbv_dma_device_ready(dma_dev)) {
 		pr_warn_ratelimited("%s ring DMA device is not ready for unmapping\n",
 				    tx ? "TX" : "RX");
@@ -1242,6 +1437,8 @@ static void tbv_path_free_frames(struct tbv_path *path, bool tx)
 	if (tx) {
 		path->tx_frames = NULL;
 		path->tx_frame_count = 0;
+		path->tx_free_count = 0;
+		path->tx_claimed = 0;
 		INIT_LIST_HEAD(&path->tx_free);
 	} else {
 		path->rx_frames = NULL;
@@ -1285,59 +1482,10 @@ static void tbv_path_free_control_packets(struct tbv_path *path)
 	path->tx_control_packet_count = 0;
 	path->tx_control_queued = 0;
 	path->tx_data_queued = 0;
-	path->tx_data_reserved = 0;
+	path->tx_zcopy_queued = 0;
+	path->tx_claimed = 0;
 	path->tx_data_queue_limit = 0;
 	INIT_LIST_HEAD(&path->tx_control_free);
-}
-
-static int tbv_path_alloc_data_packets(struct tbv_path *path)
-{
-	struct tbv_tx_packet *packets;
-	u32 count = tbv_path_data_packet_count(path);
-	u32 i;
-
-	if (!path->rail || !path->rail->peer ||
-	    path->rail->peer->backend != TBV_BACKEND_APPLE)
-		return 0;
-
-	packets = kcalloc(count, sizeof(*packets), GFP_KERNEL);
-	if (!packets)
-		return -ENOMEM;
-
-	for (i = 0; i < count; i++) {
-		struct tbv_tx_packet *packet = &packets[i];
-
-		INIT_LIST_HEAD(&packet->node);
-		packet->path = path;
-		packet->buf = kmalloc(TBV_DATA_FRAME_SIZE, GFP_KERNEL);
-		if (!packet->buf)
-			goto err;
-		packet->pooled = true;
-		list_add_tail(&packet->node, &path->tx_data_free);
-	}
-
-	path->tx_data_packets = packets;
-	path->tx_data_packet_count = count;
-	return 0;
-
-err:
-	while (i-- > 0)
-		kfree(packets[i].buf);
-	kfree(packets);
-	INIT_LIST_HEAD(&path->tx_data_free);
-	return -ENOMEM;
-}
-
-static void tbv_path_free_data_packets(struct tbv_path *path)
-{
-	u32 i;
-
-	for (i = 0; i < path->tx_data_packet_count; i++)
-		kfree(path->tx_data_packets[i].buf);
-	kfree(path->tx_data_packets);
-	path->tx_data_packets = NULL;
-	path->tx_data_packet_count = 0;
-	INIT_LIST_HEAD(&path->tx_data_free);
 }
 
 static int tbv_path_post_rx_frame(struct tbv_data_frame *f)
@@ -1349,9 +1497,9 @@ static int tbv_path_post_rx_frame(struct tbv_data_frame *f)
 	f->frame.flags = 0;
 	f->frame.sof = 0;
 	f->frame.eof = 0;
-	dma_sync_single_for_device(tb_ring_dma_device(path->rx_ring), f->dma,
-				   TBV_DATA_FRAME_SIZE, DMA_FROM_DEVICE);
-	return tb_ring_rx(path->rx_ring, &f->frame);
+	dma_sync_single_for_device(path->ring_ops->dma_device(path->rx_ring),
+				   f->dma, TBV_DATA_FRAME_SIZE, DMA_FROM_DEVICE);
+	return path->ring_ops->rx(path->rx_ring, &f->frame);
 }
 
 const char *tbv_path_state_name(enum tbv_path_state state)
@@ -1399,50 +1547,44 @@ int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 		path->remote_transmit_path = ret;
 	}
 
-	path->tx_ring = tb_ring_alloc_tx(xd->tb->nhi, tx_hop,
-					 path->cfg.tx_ring_size,
-					 path->cfg.tx_flags);
+	path->tx_ring = path->ring_ops->alloc_tx(xd ? xd->tb->nhi : NULL, tx_hop,
+						 path->cfg.tx_ring_size,
+						 path->cfg.tx_flags);
 	if (!path->tx_ring) {
 		ret = -ENOMEM;
 		goto err_in_hop;
 	}
 
-	transmit_path = tb_xdomain_alloc_out_hopid(xd,
-						   requested_transmit_path);
-	if (transmit_path < 0) {
-		ret = transmit_path;
-		goto err_tx_ring;
+	if (xd) {
+		transmit_path = tb_xdomain_alloc_out_hopid(xd,
+							   requested_transmit_path);
+		if (transmit_path < 0) {
+			ret = transmit_path;
+			goto err_tx_ring;
+		}
+		path->local_transmit_path = transmit_path;
 	}
-	path->local_transmit_path = transmit_path;
 	path->local_tx_hop = path->tx_ring->hop;
 
 	if (path->cfg.e2e)
 		e2e_tx_hop = path->tx_ring->hop;
 
 	path->tx_poll_enabled = tbv_path_progress_poll_enabled(path);
-	/*
-	 * RX frames for the Apple-compatible verbs path carry no per-message
-	 * sequence number. Processing the same RX ring from the normal
-	 * completion path and a supplemental poller can therefore expose later
-	 * frames to the verbs receive queue before earlier frames. Keep RX
-	 * completion single-sourced; TX polling is still used for timely send
-	 * completions.
-	 */
+	/* RX completion stays single-sourced; only TX is polled for progress. */
 	path->rx_supp_poll_enabled = false;
-	path->rx_progress_use = native_rx_progress && path->rail &&
-		path->rail->peer && path->rail->peer->backend == TBV_BACKEND_NATIVE &&
+	path->rx_progress_use = native_rx_progress && xd && path->ring_ops == &tbv_hw_ring_ops &&
 		!tbv_dmabuf_verbs_enabled();
 	if (native_rx_progress && native_rx_recheck_ms > 1000) {
 		ret = -EINVAL;
 		goto err_out_hop;
 	}
-	path->rx_ring = tb_ring_alloc_rx(xd->tb->nhi, rx_hop,
-					 path->cfg.rx_ring_size,
-					 path->cfg.rx_flags, e2e_tx_hop,
-					 path->cfg.sof_mask,
-					 path->cfg.eof_mask,
-					 path->rx_progress_use ? tbv_path_rx_start_poll : NULL,
-					 path->rx_progress_use ? path : NULL);
+	path->rx_ring = path->ring_ops->alloc_rx(xd ? xd->tb->nhi : NULL, rx_hop,
+						 path->cfg.rx_ring_size,
+						 path->cfg.rx_flags, e2e_tx_hop,
+						 path->cfg.sof_mask,
+						 path->cfg.eof_mask,
+						 path->rx_progress_use ? tbv_path_rx_start_poll : NULL,
+						 path->rx_progress_use ? path : NULL);
 	if (!path->rx_ring) {
 		ret = -ENOMEM;
 		goto err_out_hop;
@@ -1469,32 +1611,29 @@ int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 	ret = tbv_path_alloc_control_packets(path);
 	if (ret)
 		goto err_rx_frames;
-	ret = tbv_path_alloc_data_packets(path);
-	if (ret)
-		goto err_control_packets;
 
 	path->state = TBV_PATH_RING_ALLOCATED;
 	return 0;
 
-err_control_packets:
-	tbv_path_free_control_packets(path);
 err_rx_frames:
 	tbv_path_free_frames(path, false);
 err_tx_frames:
 	tbv_path_free_frames(path, true);
 err_rx_ring:
-	tb_ring_free(path->rx_ring);
+	path->ring_ops->free(path->rx_ring);
 	path->rx_ring = NULL;
 	path->local_rx_hop = -1;
 err_out_hop:
-	tb_xdomain_release_out_hopid(xd, path->local_transmit_path);
-	path->local_transmit_path = -1;
+	if (xd && path->local_transmit_path >= 0) {
+		tb_xdomain_release_out_hopid(xd, path->local_transmit_path);
+		path->local_transmit_path = -1;
+	}
 err_tx_ring:
-	tb_ring_free(path->tx_ring);
+	path->ring_ops->free(path->tx_ring);
 	path->tx_ring = NULL;
 	path->local_tx_hop = -1;
 err_in_hop:
-	if (path->remote_transmit_path >= 0) {
+	if (xd && path->remote_transmit_path >= 0) {
 		tb_xdomain_release_in_hopid(xd, path->remote_transmit_path);
 		path->remote_transmit_path = -1;
 	}
@@ -1511,8 +1650,8 @@ int tbv_path_start_rings(struct tbv_path *path)
 
 	if (path->rx_progress_use)
 		WRITE_ONCE(path->rx_progress_enabled, true);
-	tb_ring_start(path->tx_ring);
-	tb_ring_start(path->rx_ring);
+	path->ring_ops->start(path->tx_ring);
+	path->ring_ops->start(path->rx_ring);
 	path->state = TBV_PATH_RING_STARTED;
 	for (i = 0; i < path->rx_frame_count; i++) {
 		ret = tbv_path_post_rx_frame(&path->rx_frames[i]);
@@ -1611,58 +1750,6 @@ tbv_path_alloc_data_packet_owned(struct tbv_path *path, u8 *buf, u32 len,
 }
 
 static struct tbv_tx_packet *
-tbv_path_alloc_data_packet(struct tbv_path *path, const void *data, u32 len,
-			   tbv_path_tx_done_fn done, void *done_ctx)
-{
-	struct tbv_tx_packet *packet;
-	u8 *buf;
-
-	buf = kmemdup(data, len, GFP_KERNEL);
-	if (!buf)
-		return NULL;
-
-	packet = tbv_path_alloc_data_packet_owned(path, buf, len, done,
-						  done_ctx);
-	if (!packet)
-		kfree(buf);
-	return packet;
-}
-
-static struct tbv_tx_packet *tbv_path_alloc_pooled_data_packet(
-	struct tbv_path *path, u32 len, tbv_path_tx_done_fn done, void *done_ctx)
-{
-	struct tbv_tx_packet *packet;
-	unsigned long flags;
-
-	spin_lock_irqsave(&path->tx_lock, flags);
-	if (list_empty(&path->tx_data_free)) {
-		spin_unlock_irqrestore(&path->tx_lock, flags);
-		return NULL;
-	}
-
-	packet = list_first_entry(&path->tx_data_free, struct tbv_tx_packet,
-				  node);
-	list_del_init(&packet->node);
-	spin_unlock_irqrestore(&path->tx_lock, flags);
-
-	packet->len = len;
-	packet->done = done;
-	packet->done_ctx = done_ctx;
-	packet->owner_ctx = done_ctx;
-	packet->sof = TBV_DATA_PDF_FRAME_START;
-	packet->eof = TBV_DATA_PDF_FRAME_END;
-	packet->control = false;
-	packet->queued = false;
-	packet->zcopy = false;
-	packet->unmap_dma = false;
-	packet->raw_stream_start = false;
-	packet->raw_stream_end = false;
-	packet->raw_stream_counted = false;
-	packet->start_credit_group_frames = 0;
-	return packet;
-}
-
-static struct tbv_tx_packet *
 tbv_path_alloc_zcopy_packet(struct tbv_path *path, dma_addr_t dma, u32 len,
 			    bool unmap_dma, tbv_path_tx_done_fn done,
 			    void *done_ctx)
@@ -1746,117 +1833,44 @@ static int tbv_path_enqueue_control(struct tbv_path *path, const void *data,
 	return 0;
 }
 
-static int tbv_path_enqueue_data(struct tbv_path *path,
-				 struct tbv_tx_packet *packet,
-				 bool defer_schedule)
+static void tbv_path_return_tx_frames_locked(struct tbv_path *path,
+					     struct list_head *list,
+					     bool from_claimed)
 {
-	unsigned long flags;
+	struct tbv_data_frame *f;
+	struct tbv_data_frame *tmp;
+	u32 count = 0;
 
-	spin_lock_irqsave(&path->tx_lock, flags);
-	if (path->state != TBV_PATH_TUNNEL_ENABLED) {
-		spin_unlock_irqrestore(&path->tx_lock, flags);
-		return -ENOTCONN;
+	list_for_each_entry_safe(f, tmp, list, node) {
+		list_del_init(&f->node);
+		f->packet = NULL;
+		f->done = NULL;
+		f->done_batch = NULL;
+		f->done_ctx = NULL;
+		f->owner_ctx = NULL;
+		f->len = 0;
+		f->start_credit_group_frames = 0;
+		f->queued = false;
+		f->inflight = false;
+		list_add_tail(&f->node, &path->tx_free);
+		count++;
 	}
-	if (path->tx_data_reserved) {
-		path->tx_data_reserved--;
-	} else if (path->tx_data_queued >= path->tx_data_queue_limit) {
-		spin_unlock_irqrestore(&path->tx_lock, flags);
-		return -ENOMEM;
+	path->tx_free_count += count;
+	if (from_claimed) {
+		if (path->tx_claimed >= count)
+			path->tx_claimed -= count;
+		else
+			path->tx_claimed = 0;
 	}
-
-	packet->start_credit_group_frames = 1;
-	packet->queued = true;
-	list_add_tail(&packet->node, &path->tx_data_queue);
-	path->tx_data_queued++;
-	atomic64_inc(&path->data_tx_enqueued);
-	spin_unlock_irqrestore(&path->tx_lock, flags);
-
-	if (!defer_schedule)
-		tbv_path_schedule_tx(path);
-	return 0;
 }
 
-static int tbv_path_enqueue_data_list(struct tbv_path *path,
-				      struct list_head *packets, u32 count,
-				      bool defer_schedule)
-{
-	struct tbv_tx_packet *packet;
-	unsigned long flags;
-	bool first = true;
-	u32 used;
-
-	if (!count)
-		return 0;
-
-	spin_lock_irqsave(&path->tx_lock, flags);
-	if (path->state != TBV_PATH_TUNNEL_ENABLED) {
-		spin_unlock_irqrestore(&path->tx_lock, flags);
-		return -ENOTCONN;
-	}
-
-	used = path->tx_data_queued + path->tx_data_reserved;
-	if (count > path->tx_data_queue_limit ||
-	    used > path->tx_data_queue_limit - count) {
-		spin_unlock_irqrestore(&path->tx_lock, flags);
-		return -ENOMEM;
-	}
-
-	list_for_each_entry(packet, packets, node) {
-		packet->start_credit_group_frames = first ? count : 0;
-		packet->queued = true;
-		path->tx_data_queued++;
-		atomic64_inc(&path->data_tx_enqueued);
-		first = false;
-	}
-	list_splice_tail_init(packets, &path->tx_data_queue);
-	spin_unlock_irqrestore(&path->tx_lock, flags);
-
-	if (!defer_schedule)
-		tbv_path_schedule_tx(path);
-	return 0;
-}
-
-static int tbv_path_enqueue_reserved_data_list(struct tbv_path *path,
-					       struct list_head *packets,
-					       u32 count, bool defer_schedule)
-{
-	struct tbv_tx_packet *packet;
-	unsigned long flags;
-	bool first = true;
-
-	if (!count)
-		return 0;
-
-	spin_lock_irqsave(&path->tx_lock, flags);
-	if (path->state != TBV_PATH_TUNNEL_ENABLED) {
-		spin_unlock_irqrestore(&path->tx_lock, flags);
-		return -ENOTCONN;
-	}
-	if (path->tx_data_reserved < count) {
-		spin_unlock_irqrestore(&path->tx_lock, flags);
-		return -ENOMEM;
-	}
-
-	path->tx_data_reserved -= count;
-	list_for_each_entry(packet, packets, node) {
-		packet->start_credit_group_frames = first ? count : 0;
-		packet->queued = true;
-		path->tx_data_queued++;
-		atomic64_inc(&path->data_tx_enqueued);
-		first = false;
-	}
-	list_splice_tail_init(packets, &path->tx_data_queue);
-	spin_unlock_irqrestore(&path->tx_lock, flags);
-
-	if (!defer_schedule)
-		tbv_path_schedule_tx(path);
-	return 0;
-}
-
-int tbv_path_reserve_data(struct tbv_path *path, u32 frames)
+int tbv_path_claim_tx_frames(struct tbv_path *path, u32 frames,
+			     struct list_head *list)
 {
 	unsigned long flags;
-	u32 used;
+	u32 reserve;
+	u32 avail;
+	u32 i;
 
 	if (!frames)
 		return 0;
@@ -1867,36 +1881,146 @@ int tbv_path_reserve_data(struct tbv_path *path, u32 frames)
 		return -ENOTCONN;
 	}
 
-	used = path->tx_data_queued + path->tx_data_reserved;
-	if (frames > path->tx_data_queue_limit ||
-	    used > path->tx_data_queue_limit - frames) {
+	reserve = tbv_path_tx_control_frame_reserve(path);
+	avail = path->tx_free_count > reserve ?
+		path->tx_free_count - reserve : 0;
+	if (frames > avail) {
 		spin_unlock_irqrestore(&path->tx_lock, flags);
 		return -ENOMEM;
 	}
 
-	path->tx_data_reserved += frames;
+	for (i = 0; i < frames; i++) {
+		struct tbv_data_frame *f =
+			list_first_entry(&path->tx_free,
+					 struct tbv_data_frame, node);
+
+		list_del_init(&f->node);
+		f->packet = NULL;
+		f->done = NULL;
+		f->done_batch = NULL;
+		f->done_ctx = NULL;
+		f->owner_ctx = NULL;
+		f->len = 0;
+		f->start_credit_group_frames = 0;
+		f->sof = TBV_DATA_PDF_FRAME_START;
+		f->eof = TBV_DATA_PDF_FRAME_END;
+		f->queued = false;
+		f->inflight = false;
+		list_add_tail(&f->node, list);
+	}
+	path->tx_free_count -= frames;
+	path->tx_claimed += frames;
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 	return 0;
 }
 
-void tbv_path_release_data_reservation(struct tbv_path *path, u32 frames)
+void tbv_path_release_tx_frames(struct tbv_path *path,
+				struct list_head *list)
 {
 	unsigned long flags;
+	bool wake_build;
 
-	if (!frames)
+	if (!path || !list || list_empty(list))
 		return;
 
 	spin_lock_irqsave(&path->tx_lock, flags);
-	if (path->tx_data_reserved >= frames)
-		path->tx_data_reserved -= frames;
-	else
-		path->tx_data_reserved = 0;
+	tbv_path_return_tx_frames_locked(path, list, true);
+	wake_build = tbv_path_maybe_wake_build_locked(path);
 	spin_unlock_irqrestore(&path->tx_lock, flags);
+	if (wake_build)
+		tbv_path_queue_delayed_work(path, &path->build_work, 0);
+}
+
+int tbv_path_enqueue_tx_frames(struct tbv_path *path,
+			       struct list_head *list, u32 count,
+			       unsigned int send_flags)
+{
+	struct tbv_data_frame *f;
+	unsigned long flags;
+	bool first = true;
+
+	if (!count)
+		return 0;
+	if (send_flags & ~TBV_PATH_SEND_DEFER) {
+		tbv_path_release_tx_frames(path, list);
+		return -EINVAL;
+	}
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	if (path->state != TBV_PATH_TUNNEL_ENABLED) {
+		tbv_path_return_tx_frames_locked(path, list, true);
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		return -ENOTCONN;
+	}
+
+	if (path->tx_claimed >= count)
+		path->tx_claimed -= count;
+	else
+		path->tx_claimed = 0;
+	list_for_each_entry(f, list, node) {
+		f->start_credit_group_frames = first ? count : 0;
+		f->queued = true;
+		first = false;
+	}
+	list_splice_tail_init(list, &path->tx_data_queue);
+	path->tx_data_queued += count;
+	atomic64_add(count, &path->data_tx_enqueued);
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+
+	if (!(send_flags & TBV_PATH_SEND_DEFER))
+		tbv_path_schedule_tx(path);
+	return 0;
+}
+
+static int tbv_path_enqueue_zcopy_list(struct tbv_path *path,
+				       struct list_head *packets, u32 count,
+				       bool defer_schedule)
+{
+	struct tbv_tx_packet *packet;
+	unsigned long flags;
+	bool first = true;
+
+	if (!count)
+		return 0;
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	if (path->state != TBV_PATH_TUNNEL_ENABLED) {
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		return -ENOTCONN;
+	}
+
+	if (count > path->tx_data_queue_limit ||
+	    path->tx_zcopy_queued > path->tx_data_queue_limit - count) {
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		return -ENOMEM;
+	}
+
+	list_for_each_entry(packet, packets, node) {
+		packet->start_credit_group_frames = first ? count : 0;
+		packet->queued = true;
+		path->tx_zcopy_queued++;
+		atomic64_inc(&path->data_tx_enqueued);
+		first = false;
+	}
+	list_splice_tail_init(packets, &path->tx_zcopy_queue);
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+
+	if (!defer_schedule)
+		tbv_path_schedule_tx(path);
+	return 0;
+}
+
+static void tbv_path_arm_polls(struct tbv_path *path)
+{
+	tbv_path_queue_tx_poll(path, 0);
+	tbv_path_queue_rx_supp_poll(
+		path, msecs_to_jiffies(TBV_RX_SUPP_POLL_DELAY_MS));
 }
 
 static void tbv_path_schedule_tx(struct tbv_path *path)
 {
 	struct tbv_state *state = tbv_path_state(path);
+	bool posted_any = false;
 	unsigned long flags;
 
 	spin_lock_irqsave(&path->tx_lock, flags);
@@ -1908,43 +2032,272 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 
 	for (;;) {
-		struct tbv_tx_packet *packet;
-		struct tbv_data_frame *f;
-		bool needs_staging;
-		bool old_raw_stream_active;
-		bool old_raw_stream_end_seen;
-		void *old_raw_stream_owner;
-		u32 old_raw_stream_inflight;
-		bool charged_data_credit;
+		struct tbv_tx_packet *packet = NULL;
+		struct tbv_data_frame *f = NULL;
+		u32 saved_group[TBV_TX_SCHEDULE_BATCH];
+		LIST_HEAD(batch);
+		u32 batch_count = 0;
+		bool needs_staging = false;
+		bool old_raw_stream_active = false;
+		bool old_raw_stream_end_seen = false;
+		void *old_raw_stream_owner = NULL;
+		u32 old_raw_stream_inflight = 0;
+		bool charged_data_credit = false;
 		bool seq_assigned;
 		bool tx_control;
 		u32 tx_len;
 		bool from_control_queue;
-		u32 old_start_credit_group_frames;
+		u32 old_start_credit_group_frames = 0;
 		int ret;
 
 		spin_lock_irqsave(&path->tx_lock, flags);
 		if (path->state != TBV_PATH_TUNNEL_ENABLED ||
 		    (list_empty(&path->tx_control_queue) &&
-		     list_empty(&path->tx_data_queue))) {
+		     list_empty(&path->tx_data_queue) &&
+		     list_empty(&path->tx_zcopy_queue))) {
 			path->tx_scheduling = false;
 			spin_unlock_irqrestore(&path->tx_lock, flags);
-			return;
+			goto out_arm;
+		}
+
+		if (!path->tx_raw_stream_active &&
+		    list_empty(&path->tx_control_queue) &&
+		    !list_empty(&path->tx_data_queue)) {
+			u32 tx_inflight_limit =
+				tbv_path_tx_inflight_limit(path);
+			u32 inflight = atomic_read(&path->tx_inflight);
+			bool use_credits = path->tx_remote_data_credit_max != 0;
+
+			while (batch_count < TBV_TX_SCHEDULE_BATCH &&
+			       !list_empty(&path->tx_data_queue)) {
+				if (tx_inflight_limit &&
+				    inflight + batch_count >= tx_inflight_limit)
+					break;
+				f = list_first_entry(&path->tx_data_queue,
+						     struct tbv_data_frame,
+						     node);
+				if (use_credits) {
+					u32 req =
+						tbv_native_data_start_credit_required(
+							f->start_credit_group_frames,
+							path->tx_remote_data_credit_max);
+
+					if (path->tx_remote_data_credits <
+					    max_t(u32, 1, req)) {
+						if (!batch_count) {
+							if (state)
+								atomic64_inc(&state->data_tx_credit_stalls);
+							atomic64_inc(&path->data_tx_credit_stalls);
+						}
+						break;
+					}
+					path->tx_remote_data_credits--;
+					charged_data_credit = true;
+				}
+				saved_group[batch_count] =
+					f->start_credit_group_frames;
+				f->start_credit_group_frames = 0;
+				path->tx_data_queued--;
+				list_del_init(&f->node);
+				f->queued = false;
+				f->inflight = true;
+				list_add_tail(&f->node, &batch);
+				batch_count++;
+			}
+			if (!batch_count) {
+				path->tx_scheduling = false;
+				spin_unlock_irqrestore(&path->tx_lock, flags);
+				goto out_arm;
+			}
+			atomic_add(batch_count, &path->tx_inflight);
+			spin_unlock_irqrestore(&path->tx_lock, flags);
+
+			{
+				struct device *dma_dev =
+					path->ring_ops->dma_device(
+						path->tx_ring);
+				u32 posted_frames = 0;
+				u64 posted_bytes = 0;
+
+				while (!list_empty(&batch)) {
+					f = list_first_entry(
+						&batch, struct tbv_data_frame,
+						node);
+					list_del_init(&f->node);
+					seq_assigned = charged_data_credit &&
+						       f->len >=
+						       TBV_NATIVE_DATA_HDR_SIZE &&
+						       path->rail &&
+						       path->rail->peer;
+					if (seq_assigned)
+						tbv_wire_put_le16(
+							f->buf +
+							TBV_NATIVE_DATA_PATH_SEQ_OFFSET,
+							TBV_NATIVE_DATA_PATH_SEQ_PRESENT |
+							(path->tx_data_seq++ &
+							 TBV_NATIVE_DATA_PATH_SEQ_MASK));
+					f->frame.callback = tbv_path_tx_complete;
+					f->frame.size =
+						f->len == TBV_DATA_FRAME_SIZE ?
+						0 : f->len;
+					f->frame.flags = 0;
+					f->frame.sof = f->sof;
+					f->frame.eof = f->eof;
+					dma_sync_single_for_device(
+						dma_dev, f->dma,
+						TBV_DATA_FRAME_SIZE,
+						DMA_TO_DEVICE);
+
+					tx_len = f->len;
+					ret = path->ring_ops->tx(path->tx_ring,
+								 &f->frame);
+					if (!ret) {
+						posted_frames++;
+						posted_bytes += tx_len;
+						posted_any = true;
+						continue;
+					}
+
+					if (posted_frames) {
+						if (state)
+							atomic64_add(
+								posted_frames,
+								&state->data_tx_posted);
+						atomic64_add(
+							posted_frames,
+							&path->data_tx_posted);
+						atomic64_add(posted_bytes,
+							     &path->tx_bytes);
+					}
+					if (state)
+						atomic64_inc(
+							&state->data_tx_errors);
+					if (seq_assigned)
+						path->tx_data_seq--;
+					f->frame.callback = NULL;
+					list_add(&f->node, &batch);
+
+					{
+						u32 remaining =
+							batch_count -
+							posted_frames;
+						LIST_HEAD(failed);
+						struct tbv_data_frame *cur;
+						struct tbv_data_frame *tmp;
+
+						spin_lock_irqsave(
+							&path->tx_lock, flags);
+						if (charged_data_credit) {
+							path->tx_remote_data_credits =
+								min_t(u32,
+								      path->tx_remote_data_credits +
+								      remaining,
+								      path->tx_remote_data_credit_max);
+						}
+						if (ret == -ENOMEM &&
+						    path->state ==
+						    TBV_PATH_TUNNEL_ENABLED) {
+							u32 j = batch_count;
+
+							list_for_each_entry_safe_reverse(
+								cur, tmp,
+								&batch, node) {
+								j--;
+								list_del_init(
+									&cur->node);
+								cur->inflight =
+									false;
+								if (cur->done ||
+								    cur->owner_ctx) {
+									list_add(
+										&cur->node,
+										&path->tx_data_queue);
+									path->tx_data_queued++;
+									cur->queued =
+										true;
+									cur->start_credit_group_frames =
+										saved_group[j];
+								} else {
+									list_add_tail(
+										&cur->node,
+										&failed);
+								}
+							}
+							if (!list_empty(&failed))
+								tbv_path_return_tx_frames_locked(
+									path,
+									&failed,
+									false);
+							path->tx_scheduling =
+								false;
+							spin_unlock_irqrestore(
+								&path->tx_lock,
+								flags);
+							atomic_sub(
+								remaining,
+								&path->tx_inflight);
+							goto out_arm;
+						}
+						list_for_each_entry(
+							cur, &batch, node)
+							cur->inflight = false;
+						list_splice_init(&batch,
+								 &failed);
+						path->tx_scheduling = false;
+						spin_unlock_irqrestore(
+							&path->tx_lock, flags);
+						atomic_sub(remaining,
+							   &path->tx_inflight);
+						list_for_each_entry(
+							cur, &failed, node) {
+							tbv_path_tx_done_fn done =
+								cur->done;
+							void *done_ctx =
+								cur->done_ctx;
+
+							cur->done = NULL;
+							cur->done_batch = NULL;
+							cur->done_ctx = NULL;
+							if (done)
+								done(done_ctx,
+								     ret);
+						}
+						spin_lock_irqsave(
+							&path->tx_lock, flags);
+						tbv_path_return_tx_frames_locked(
+							path, &failed, false);
+						spin_unlock_irqrestore(
+							&path->tx_lock, flags);
+						goto out_arm;
+					}
+				}
+				if (posted_frames) {
+					if (state)
+						atomic64_add(
+							posted_frames,
+							&state->data_tx_posted);
+					atomic64_add(posted_frames,
+						     &path->data_tx_posted);
+					atomic64_add(posted_bytes,
+						     &path->tx_bytes);
+				}
+			}
+			continue;
 		}
 
 		if (path->tx_raw_stream_active) {
-			if (list_empty(&path->tx_data_queue)) {
+			if (list_empty(&path->tx_zcopy_queue)) {
 				path->tx_scheduling = false;
 				spin_unlock_irqrestore(&path->tx_lock, flags);
-				return;
+				goto out_arm;
 			}
-			packet = list_first_entry(&path->tx_data_queue,
+			packet = list_first_entry(&path->tx_zcopy_queue,
 						  struct tbv_tx_packet, node);
 			if (!packet->zcopy || packet->raw_stream_start ||
 			    packet->owner_ctx != path->tx_raw_stream_owner) {
 				path->tx_scheduling = false;
 				spin_unlock_irqrestore(&path->tx_lock, flags);
-				return;
+				goto out_arm;
 			}
 			from_control_queue = false;
 			needs_staging = false;
@@ -1954,12 +2307,7 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 			from_control_queue = true;
 			needs_staging = true;
 		} else {
-			if (list_empty(&path->tx_data_queue)) {
-				path->tx_scheduling = false;
-				spin_unlock_irqrestore(&path->tx_lock, flags);
-				return;
-			}
-			packet = list_first_entry(&path->tx_data_queue,
+			packet = list_first_entry(&path->tx_zcopy_queue,
 						  struct tbv_tx_packet, node);
 			from_control_queue = false;
 			needs_staging = !packet->zcopy;
@@ -1974,34 +2322,31 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 				    tx_inflight_limit) {
 				path->tx_scheduling = false;
 				spin_unlock_irqrestore(&path->tx_lock, flags);
-				return;
+				goto out_arm;
 			}
 		}
 
 		if (needs_staging && list_empty(&path->tx_free)) {
 			path->tx_scheduling = false;
 			spin_unlock_irqrestore(&path->tx_lock, flags);
-			return;
+			goto out_arm;
 		}
 		if (needs_staging && !from_control_queue) {
 			u32 reserve = tbv_path_tx_control_frame_reserve(path);
-			u32 inflight = atomic_read(&path->tx_inflight);
-			u32 available = path->tx_frame_count > inflight ?
-					path->tx_frame_count - inflight : 0;
 
-			if (available <= reserve) {
+			if (path->tx_free_count <= reserve) {
 				path->tx_scheduling = false;
 				spin_unlock_irqrestore(&path->tx_lock, flags);
-				return;
+				goto out_arm;
 			}
 		}
 
-		charged_data_credit = false;
-		old_start_credit_group_frames = packet->start_credit_group_frames;
+		old_start_credit_group_frames =
+			packet->start_credit_group_frames;
 		if (!packet->control && path->tx_remote_data_credit_max) {
 			u32 start_credit_required =
 				tbv_native_data_start_credit_required(
-					packet->start_credit_group_frames,
+					old_start_credit_group_frames,
 					path->tx_remote_data_credit_max);
 
 			if (path->tx_remote_data_credits <
@@ -2011,17 +2356,17 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 				atomic64_inc(&path->data_tx_credit_stalls);
 				path->tx_scheduling = false;
 				spin_unlock_irqrestore(&path->tx_lock, flags);
-				return;
+				goto out_arm;
 			}
 			path->tx_remote_data_credits--;
 			charged_data_credit = true;
 		}
-		packet->start_credit_group_frames = 0;
 
+		packet->start_credit_group_frames = 0;
 		if (from_control_queue)
 			path->tx_control_queued--;
 		else
-			path->tx_data_queued--;
+			path->tx_zcopy_queued--;
 		list_del_init(&packet->node);
 		packet->queued = false;
 		old_raw_stream_active = path->tx_raw_stream_active;
@@ -2032,10 +2377,9 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 
 		if (needs_staging) {
 			f = list_first_entry(&path->tx_free,
-					     struct tbv_data_frame, free_node);
-			list_del_init(&f->free_node);
-		} else {
-			f = NULL;
+					     struct tbv_data_frame, node);
+			list_del_init(&f->node);
+			path->tx_free_count--;
 		}
 		atomic_inc(&path->tx_inflight);
 		spin_unlock_irqrestore(&path->tx_lock, flags);
@@ -2056,17 +2400,13 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 
 			/* The completion may free the packet before we count it. */
 			tx_len = packet->len;
-			ret = tb_ring_tx(path->tx_ring, &packet->frame);
+			ret = path->ring_ops->tx(path->tx_ring, &packet->frame);
 			if (!ret) {
 				if (state)
 					atomic64_inc(&state->data_tx_posted);
 				atomic64_inc(&path->data_tx_posted);
 				atomic64_add(tx_len, &path->tx_bytes);
-				tbv_path_queue_tx_poll(path, 0);
-				tbv_path_queue_rx_supp_poll(
-					path,
-					msecs_to_jiffies(
-						TBV_RX_SUPP_POLL_DELAY_MS));
+				posted_any = true;
 				continue;
 			}
 
@@ -2090,15 +2430,15 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 			if (ret == -ENOMEM &&
 			    path->state == TBV_PATH_TUNNEL_ENABLED &&
 			    (packet->done || packet->owner_ctx)) {
-				list_add(&packet->node, &path->tx_data_queue);
-				path->tx_data_queued++;
+				list_add(&packet->node, &path->tx_zcopy_queue);
+				path->tx_zcopy_queued++;
 				packet->queued = true;
 				packet->start_credit_group_frames =
 					old_start_credit_group_frames;
 				path->tx_scheduling = false;
 				spin_unlock_irqrestore(&path->tx_lock, flags);
 				atomic_dec(&path->tx_inflight);
-				return;
+				goto out_arm;
 			}
 			spin_unlock_irqrestore(&path->tx_lock, flags);
 			atomic_dec(&path->tx_inflight);
@@ -2107,14 +2447,13 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 			spin_lock_irqsave(&path->tx_lock, flags);
 			path->tx_scheduling = false;
 			spin_unlock_irqrestore(&path->tx_lock, flags);
-			return;
+			goto out_arm;
 		}
 
 		memcpy(f->buf, packet->buf, packet->len);
 		seq_assigned = charged_data_credit &&
 			       packet->len >= TBV_NATIVE_DATA_HDR_SIZE &&
-			       path->rail && path->rail->peer &&
-			       path->rail->peer->backend == TBV_BACKEND_NATIVE;
+			       path->rail && path->rail->peer;
 		if (seq_assigned)
 			tbv_wire_put_le16(f->buf +
 					  TBV_NATIVE_DATA_PATH_SEQ_OFFSET,
@@ -2130,13 +2469,13 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 		f->frame.flags = 0;
 		f->frame.sof = packet->sof;
 		f->frame.eof = packet->eof;
-		dma_sync_single_for_device(tb_ring_dma_device(path->tx_ring),
+		dma_sync_single_for_device(path->ring_ops->dma_device(path->tx_ring),
 					   f->dma, TBV_DATA_FRAME_SIZE,
 					   DMA_TO_DEVICE);
 
 		tx_len = packet->len;
 		tx_control = packet->control;
-		ret = tb_ring_tx(path->tx_ring, &f->frame);
+		ret = path->ring_ops->tx(path->tx_ring, &f->frame);
 		if (!ret) {
 			if (state)
 				atomic64_inc(&state->data_tx_posted);
@@ -2145,10 +2484,7 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 			else
 				atomic64_inc(&path->data_tx_posted);
 			atomic64_add(tx_len, &path->tx_bytes);
-			tbv_path_queue_tx_poll(path, 0);
-			tbv_path_queue_rx_supp_poll(
-				path,
-				msecs_to_jiffies(TBV_RX_SUPP_POLL_DELAY_MS));
+			posted_any = true;
 			continue;
 		}
 
@@ -2162,7 +2498,8 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 		f->done_ctx = NULL;
 		f->frame.callback = NULL;
 		spin_lock_irqsave(&path->tx_lock, flags);
-		list_add_tail(&f->free_node, &path->tx_free);
+		list_add_tail(&f->node, &path->tx_free);
+		path->tx_free_count++;
 		path->tx_raw_stream_active = old_raw_stream_active;
 		path->tx_raw_stream_owner = old_raw_stream_owner;
 		path->tx_raw_stream_end_seen = old_raw_stream_end_seen;
@@ -2180,8 +2517,8 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 				list_add(&packet->node, &path->tx_control_queue);
 				path->tx_control_queued++;
 			} else {
-				list_add(&packet->node, &path->tx_data_queue);
-				path->tx_data_queued++;
+				list_add(&packet->node, &path->tx_zcopy_queue);
+				path->tx_zcopy_queued++;
 				packet->start_credit_group_frames =
 					old_start_credit_group_frames;
 			}
@@ -2189,7 +2526,7 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 			path->tx_scheduling = false;
 			spin_unlock_irqrestore(&path->tx_lock, flags);
 			atomic_dec(&path->tx_inflight);
-			return;
+			goto out_arm;
 		}
 		spin_unlock_irqrestore(&path->tx_lock, flags);
 		atomic_dec(&path->tx_inflight);
@@ -2197,8 +2534,12 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 		spin_lock_irqsave(&path->tx_lock, flags);
 		path->tx_scheduling = false;
 		spin_unlock_irqrestore(&path->tx_lock, flags);
-		return;
+		goto out_arm;
 	}
+
+out_arm:
+	if (posted_any)
+		tbv_path_arm_polls(path);
 }
 
 void tbv_path_kick_tx(struct tbv_path *path)
@@ -2211,7 +2552,8 @@ int tbv_path_send(struct tbv_path *path, const void *data, u32 len,
 		  unsigned int send_flags,
 		  tbv_path_tx_done_fn done, void *done_ctx)
 {
-	struct tbv_tx_packet *packet;
+	struct tbv_data_frame *f;
+	LIST_HEAD(frames);
 	int ret;
 
 	if (!len || len > TBV_DATA_FRAME_SIZE)
@@ -2224,18 +2566,16 @@ int tbv_path_send(struct tbv_path *path, const void *data, u32 len,
 		return tbv_path_enqueue_control(path, data, len, done, done_ctx);
 	}
 
-	packet = tbv_path_alloc_data_packet(path, data, len, done, done_ctx);
-	if (!packet)
-		return -ENOMEM;
-
-	ret = tbv_path_enqueue_data(path, packet,
-				    send_flags & TBV_PATH_SEND_DEFER);
-	if (ret) {
-		kfree(packet->buf);
-		kfree(packet);
+	ret = tbv_path_claim_tx_frames(path, 1, &frames);
+	if (ret)
 		return ret;
-	}
-	return 0;
+	f = list_first_entry(&frames, struct tbv_data_frame, node);
+	memcpy(f->buf, data, len);
+	f->len = len;
+	f->done = done;
+	f->done_ctx = done_ctx;
+	f->owner_ctx = done_ctx;
+	return tbv_path_enqueue_tx_frames(path, &frames, 1, send_flags);
 }
 
 int tbv_path_send_owned(struct tbv_path *path, void *data, u32 len,
@@ -2252,7 +2592,8 @@ int tbv_path_send_marked_owned(struct tbv_path *path, void *data, u32 len,
 			       u8 sof, u8 eof, unsigned int send_flags,
 			       tbv_path_tx_done_fn done, void *done_ctx)
 {
-	struct tbv_tx_packet *packet;
+	struct tbv_data_frame *f;
+	LIST_HEAD(frames);
 	int ret;
 
 	if (!data)
@@ -2264,78 +2605,21 @@ int tbv_path_send_marked_owned(struct tbv_path *path, void *data, u32 len,
 		return -EINVAL;
 	}
 
-	packet = tbv_path_alloc_data_packet_owned(path, data, len, done,
-						  done_ctx);
-	if (!packet) {
+	ret = tbv_path_claim_tx_frames(path, 1, &frames);
+	if (ret) {
 		kfree(data);
-		return -ENOMEM;
-	}
-	packet->sof = sof;
-	packet->eof = eof;
-
-	ret = tbv_path_enqueue_data(path, packet,
-				    send_flags & TBV_PATH_SEND_DEFER);
-	if (ret) {
-		kfree(packet->buf);
-		kfree(packet);
 		return ret;
 	}
-	return 0;
-}
-
-int tbv_path_send_marked_fill(struct tbv_path *path, u32 len,
-			      u8 sof, u8 eof, unsigned int send_flags,
-			      tbv_path_tx_fill_fn fill, void *fill_ctx,
-			      tbv_path_tx_done_fn done, void *done_ctx)
-{
-	struct tbv_tx_packet *packet;
-	u8 *buf;
-	int ret;
-
-	if (!fill)
-		return -EINVAL;
-	if (!len || len > TBV_DATA_FRAME_SIZE ||
-	    (send_flags & ~(TBV_PATH_SEND_CONTROL | TBV_PATH_SEND_DEFER)) ||
-	    (send_flags & TBV_PATH_SEND_CONTROL))
-		return -EINVAL;
-
-	packet = tbv_path_alloc_pooled_data_packet(path, len, done, done_ctx);
-	if (packet) {
-		ret = fill(fill_ctx, packet->buf, len);
-		if (ret) {
-			packet->done = NULL;
-			packet->done_ctx = NULL;
-			tbv_path_tx_packet_release(packet, ret);
-			return ret;
-		}
-	} else {
-		buf = kmalloc(len, GFP_KERNEL);
-		if (!buf)
-			return -ENOMEM;
-		ret = fill(fill_ctx, buf, len);
-		if (ret) {
-			kfree(buf);
-			return ret;
-		}
-		packet = tbv_path_alloc_data_packet_owned(path, buf, len,
-							  done, done_ctx);
-		if (!packet) {
-			kfree(buf);
-			return -ENOMEM;
-		}
-	}
-
-	packet->sof = sof;
-	packet->eof = eof;
-	ret = tbv_path_enqueue_data(path, packet,
-				    send_flags & TBV_PATH_SEND_DEFER);
-	if (ret) {
-		packet->done = NULL;
-		packet->done_ctx = NULL;
-		tbv_path_tx_packet_release(packet, ret);
-		return ret;
-	}
-	return 0;
+	f = list_first_entry(&frames, struct tbv_data_frame, node);
+	memcpy(f->buf, data, len);
+	kfree(data);
+	f->len = len;
+	f->sof = sof;
+	f->eof = eof;
+	f->done = done;
+	f->done_ctx = done_ctx;
+	f->owner_ctx = done_ctx;
+	return tbv_path_enqueue_tx_frames(path, &frames, 1, send_flags);
 }
 
 static void tbv_path_release_packet_list(struct list_head *packets, int status)
@@ -2347,26 +2631,6 @@ static void tbv_path_release_packet_list(struct list_head *packets, int status)
 		list_del_init(&packet->node);
 		tbv_path_tx_packet_release(packet, status);
 	}
-}
-
-static void tbv_path_release_packet_list_silent(struct list_head *packets,
-						int status)
-{
-	while (!list_empty(packets)) {
-		struct tbv_tx_packet *packet =
-			list_first_entry(packets, struct tbv_tx_packet, node);
-
-		list_del_init(&packet->node);
-		packet->done = NULL;
-		packet->done_ctx = NULL;
-		tbv_path_tx_packet_release(packet, status);
-	}
-}
-
-void tbv_path_release_prepared_list_silent(struct list_head *packets,
-					   int status)
-{
-	tbv_path_release_packet_list_silent(packets, status);
 }
 
 struct tbv_path_cancel_done {
@@ -2391,100 +2655,22 @@ static void tbv_path_cancel_record_done(struct tbv_path_cancel_done *done,
 	packet->owner_ctx = NULL;
 }
 
-static void tbv_path_release_owned_frame_list(struct list_head *frames)
+static void tbv_path_cancel_record_frame_done(struct tbv_path_cancel_done *done,
+					      u32 *done_count, u32 done_max,
+					      struct tbv_data_frame *f)
 {
-	while (!list_empty(frames)) {
-		struct tbv_path_owned_frame *frame =
-			list_first_entry(frames, struct tbv_path_owned_frame,
-					 node);
+	if (!f || !f->done)
+		return;
+	if (*done_count >= done_max)
+		return;
 
-		list_del_init(&frame->node);
-		kfree(frame->data);
-		kfree(frame);
-	}
-}
-
-int tbv_path_prepare_owned_list(struct tbv_path *path,
-				struct list_head *frames,
-				struct list_head *packets,
-				u32 *packet_count_out,
-				unsigned int send_flags,
-				tbv_path_tx_done_fn done,
-				void *done_ctx)
-{
-	struct tbv_path_owned_frame *owned;
-	struct tbv_tx_packet *packet;
-	LIST_HEAD(prepared);
-	u32 packet_count = 0;
-	int ret;
-
-	if (!path || !frames || !packets || !packet_count_out)
-		return -EINVAL;
-	*packet_count_out = 0;
-	if (send_flags & ~(TBV_PATH_SEND_DEFER)) {
-		tbv_path_release_owned_frame_list(frames);
-		return -EINVAL;
-	}
-
-	while (!list_empty(frames)) {
-		owned = list_first_entry(frames, struct tbv_path_owned_frame,
-					 node);
-		list_del_init(&owned->node);
-
-		if (!owned->data || !owned->len ||
-		    owned->len > TBV_DATA_FRAME_SIZE) {
-			kfree(owned->data);
-			kfree(owned);
-			ret = -EINVAL;
-			goto err_release;
-		}
-
-		packet = tbv_path_alloc_data_packet_owned(path, owned->data,
-							  owned->len, done,
-							  done_ctx);
-		if (!packet) {
-			kfree(owned->data);
-			kfree(owned);
-			ret = -ENOMEM;
-			goto err_release;
-		}
-		owned->data = NULL;
-		packet->sof = owned->sof;
-		packet->eof = owned->eof;
-		list_add_tail(&packet->node, &prepared);
-		packet_count++;
-		kfree(owned);
-	}
-
-	list_splice_tail_init(&prepared, packets);
-	*packet_count_out = packet_count;
-	return 0;
-
-err_release:
-	tbv_path_release_packet_list_silent(&prepared, ret);
-	tbv_path_release_owned_frame_list(frames);
-	return ret;
-}
-
-int tbv_path_enqueue_prepared_reserved(struct tbv_path *path,
-				       struct list_head *packets,
-				       u32 packet_count,
-				       unsigned int send_flags)
-{
-	int ret;
-
-	if (!path || !packets)
-		return -EINVAL;
-	if (send_flags & ~(TBV_PATH_SEND_DEFER)) {
-		tbv_path_release_packet_list_silent(packets, -EINVAL);
-		return -EINVAL;
-	}
-
-	ret = tbv_path_enqueue_reserved_data_list(
-		path, packets, packet_count, send_flags & TBV_PATH_SEND_DEFER);
-	if (ret)
-		tbv_path_release_packet_list_silent(packets, ret);
-	return ret;
+	done[*done_count].done = f->done;
+	done[*done_count].ctx = f->done_ctx;
+	(*done_count)++;
+	f->done = NULL;
+	f->done_batch = NULL;
+	f->done_ctx = NULL;
+	f->owner_ctx = NULL;
 }
 
 int tbv_path_send_page_stream(struct tbv_path *path,
@@ -2526,7 +2712,7 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 	else
 		max_raw_payload = TBV_NATIVE_DATA_MAX_PAYLOAD;
 
-	dma_dev = tb_ring_dma_device(path->tx_ring);
+	dma_dev = path->ring_ops->dma_device(path->tx_ring);
 	if (!tbv_dma_device_ready(dma_dev)) {
 		ret = -EPROBE_DEFER;
 		goto err_meta_done;
@@ -2609,8 +2795,8 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 		prepared += len;
 	}
 
-	ret = tbv_path_enqueue_data_list(path, &packets, packet_count,
-					 send_flags & TBV_PATH_SEND_DEFER);
+	ret = tbv_path_enqueue_zcopy_list(path, &packets, packet_count,
+					  send_flags & TBV_PATH_SEND_DEFER);
 	if (ret)
 		goto err_release;
 	return 0;
@@ -2637,14 +2823,26 @@ static bool tbv_path_packet_matches(const struct tbv_tx_packet *packet,
 	       packet->done_ctx == done_ctx;
 }
 
+static bool tbv_path_frame_matches(const struct tbv_data_frame *f,
+				   tbv_path_tx_done_fn done, void *done_ctx,
+				   void *owner_ctx)
+{
+	if (owner_ctx && f->owner_ctx == owner_ctx)
+		return true;
+	return done && done_ctx && f->done == done && f->done_ctx == done_ctx;
+}
+
 static void tbv_path_cancel_data_match(struct tbv_path *path,
 				       tbv_path_tx_done_fn done, void *done_ctx,
 				       void *owner_ctx)
 {
 	struct tbv_tx_packet *packet;
 	struct tbv_tx_packet *tmp;
+	struct tbv_data_frame *f;
+	struct tbv_data_frame *ftmp;
 	struct tbv_path_cancel_done *done_list;
-	LIST_HEAD(cancel);
+	LIST_HEAD(cancel_packets);
+	LIST_HEAD(cancel_frames);
 	unsigned long flags;
 	u32 i;
 	u32 done_count = 0;
@@ -2668,30 +2866,47 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 		path->tx_raw_stream_inflight = 0;
 		raw_stream_canceled = true;
 	}
-	list_for_each_entry_safe(packet, tmp, &path->tx_data_queue, node) {
+	list_for_each_entry_safe(f, ftmp, &path->tx_data_queue, node) {
+		if (!tbv_path_frame_matches(f, done, done_ctx, owner_ctx))
+			continue;
+		list_del_init(&f->node);
+		f->queued = false;
+		if (path->tx_data_queued)
+			path->tx_data_queued--;
+		f->owner_ctx = NULL;
+		list_add_tail(&f->node, &cancel_frames);
+	}
+	list_for_each_entry_safe(packet, tmp, &path->tx_zcopy_queue, node) {
 		if (!tbv_path_packet_matches(packet, done, done_ctx,
 					     owner_ctx))
 			continue;
 		list_del_init(&packet->node);
 		packet->queued = false;
-			if (path->tx_data_queued)
-				path->tx_data_queued--;
-			packet->owner_ctx = NULL;
-			list_add_tail(&packet->node, &cancel);
+		if (path->tx_zcopy_queued)
+			path->tx_zcopy_queued--;
+		packet->owner_ctx = NULL;
+		list_add_tail(&packet->node, &cancel_packets);
 	}
 
 	for (i = 0; i < path->tx_frame_count; i++) {
-		struct tbv_data_frame *f = &path->tx_frames[i];
-
+		f = &path->tx_frames[i];
 		packet = f->packet;
-		if (!packet || packet->control ||
-		    !tbv_path_packet_matches(packet, done, done_ctx,
-					     owner_ctx))
-			continue;
-		tbv_path_cancel_record_done(done_list, &done_count, done_max,
-					    packet);
-		f->done = NULL;
-		f->done_ctx = NULL;
+		if (packet) {
+			if (packet->control ||
+			    !tbv_path_packet_matches(packet, done, done_ctx,
+						     owner_ctx))
+				continue;
+			tbv_path_cancel_record_done(done_list, &done_count,
+						    done_max, packet);
+			f->done = NULL;
+			f->done_ctx = NULL;
+		} else if (f->inflight &&
+			   tbv_path_frame_matches(f, done, done_ctx,
+						  owner_ctx)) {
+			tbv_path_cancel_record_frame_done(done_list,
+							  &done_count, done_max,
+							  f);
+		}
 	}
 
 	list_for_each_entry_safe(packet, tmp, &path->tx_zcopy_inflight, node) {
@@ -2705,8 +2920,30 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 	}
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 
-	while (!list_empty(&cancel)) {
-		packet = list_first_entry(&cancel, struct tbv_tx_packet, node);
+	list_for_each_entry(f, &cancel_frames, node) {
+		tbv_path_tx_done_fn f_done = f->done;
+		void *f_done_ctx = f->done_ctx;
+
+		f->done = NULL;
+		f->done_batch = NULL;
+		f->done_ctx = NULL;
+		if (f_done)
+			f_done(f_done_ctx, -ECANCELED);
+	}
+	if (!list_empty(&cancel_frames)) {
+		bool wake_build;
+
+		spin_lock_irqsave(&path->tx_lock, flags);
+		tbv_path_return_tx_frames_locked(path, &cancel_frames, false);
+		wake_build = tbv_path_maybe_wake_build_locked(path);
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		if (wake_build)
+			tbv_path_queue_delayed_work(path, &path->build_work, 0);
+	}
+
+	while (!list_empty(&cancel_packets)) {
+		packet = list_first_entry(&cancel_packets,
+					  struct tbv_tx_packet, node);
 		list_del_init(&packet->node);
 		tbv_path_tx_packet_release(packet, -ECANCELED);
 	}
@@ -2733,17 +2970,22 @@ void tbv_path_cancel_data_owner_ctx(struct tbv_path *path, void *owner_ctx)
 
 static void tbv_path_flush_tx_queue(struct tbv_path *path, int status)
 {
+	struct tbv_data_frame *f;
 	LIST_HEAD(control);
-	LIST_HEAD(data);
+	LIST_HEAD(data_frames);
+	LIST_HEAD(zcopy);
 	unsigned long flags;
 
 	spin_lock_irqsave(&path->tx_lock, flags);
 	list_splice_init(&path->tx_control_queue, &control);
-	list_splice_init(&path->tx_data_queue, &data);
+	list_splice_init(&path->tx_data_queue, &data_frames);
+	list_splice_init(&path->tx_zcopy_queue, &zcopy);
 	path->tx_control_queued = 0;
 	path->tx_data_queued = 0;
-	path->tx_data_reserved = 0;
+	path->tx_zcopy_queued = 0;
+	path->tx_claimed = 0;
 	path->tx_scheduling = false;
+	path->tx_build_waiting = false;
 	path->tx_raw_stream_active = false;
 	path->tx_raw_stream_owner = NULL;
 	path->tx_raw_stream_end_seen = false;
@@ -2758,9 +3000,25 @@ static void tbv_path_flush_tx_queue(struct tbv_path *path, int status)
 		tbv_path_tx_packet_release(packet, status);
 	}
 
-	while (!list_empty(&data)) {
+	list_for_each_entry(f, &data_frames, node) {
+		tbv_path_tx_done_fn done = f->done;
+		void *done_ctx = f->done_ctx;
+
+		f->done = NULL;
+		f->done_batch = NULL;
+		f->done_ctx = NULL;
+		if (done)
+			done(done_ctx, status);
+	}
+	if (!list_empty(&data_frames)) {
+		spin_lock_irqsave(&path->tx_lock, flags);
+		tbv_path_return_tx_frames_locked(path, &data_frames, false);
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+	}
+
+	while (!list_empty(&zcopy)) {
 		struct tbv_tx_packet *packet =
-			list_first_entry(&data, struct tbv_tx_packet, node);
+			list_first_entry(&zcopy, struct tbv_tx_packet, node);
 
 		list_del_init(&packet->node);
 		tbv_path_tx_packet_release(packet, status);
@@ -2778,11 +3036,11 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 	tbv_path_rx_progress_disable(path);
 
 	/* Build jobs hold rail references, so none is left by now. */
-	cancel_work_sync(&path->build_work);
+	cancel_delayed_work_sync(&path->build_work);
 	cancel_delayed_work_sync(&path->tx_poll_work);
 	cancel_delayed_work_sync(&path->rx_supp_poll_work);
 
-	if (tunnel_enabled) {
+	if (tunnel_enabled && xd) {
 		int ret = tbv_path_disable_tunnel(path, xd);
 
 		if (ret)
@@ -2801,12 +3059,12 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 		bool stopped = path->rail && READ_ONCE(path->rail->rings_stopped);
 
 		if (path->rx_ring && !stopped)
-			tb_ring_stop(path->rx_ring);
+			path->ring_ops->stop(path->rx_ring);
 		if (path->tx_ring && !stopped)
-			tb_ring_stop(path->tx_ring);
+			path->ring_ops->stop(path->tx_ring);
 		path->state = TBV_PATH_RING_ALLOCATED;
 	}
-	if (!tunnel_enabled && path->remote_transmit_path >= 0) {
+	if (xd && !tunnel_enabled && path->remote_transmit_path >= 0) {
 		tb_xdomain_release_in_hopid(xd, path->remote_transmit_path);
 		path->remote_transmit_path = -1;
 	}
@@ -2815,23 +3073,22 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 
 	if (path->rx_ring) {
 		tbv_path_free_frames(path, false);
-		tb_ring_free(path->rx_ring);
+		path->ring_ops->free(path->rx_ring);
 		path->rx_ring = NULL;
 		path->local_rx_hop = -1;
 	}
 
-	if (path->local_transmit_path >= 0) {
+	if (xd && path->local_transmit_path >= 0) {
 		tb_xdomain_release_out_hopid(xd, path->local_transmit_path);
 		path->local_transmit_path = -1;
 	}
 
 	if (path->tx_ring) {
 		tbv_path_free_frames(path, true);
-		tb_ring_free(path->tx_ring);
+		path->ring_ops->free(path->tx_ring);
 		path->tx_ring = NULL;
 		path->local_tx_hop = -1;
 	}
-	tbv_path_free_data_packets(path);
 	tbv_path_free_control_packets(path);
 
 	path->state = TBV_PATH_STOPPED;

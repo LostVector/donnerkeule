@@ -3,6 +3,20 @@
  * The opt-in mode reserves the native rings for descriptors, in both
  * directions. Ordinary MRs use bounded coherent staging; DMA-BUF MRs do not.
  */
+/*
+ * Locking
+ *
+ *   dmabuf_engine.rx_lock > state->lock
+ *   dmabuf_engine.rx_lock > dmabuf_engine.ring_lock
+ *   state->lock           > dmabuf_engine.ring_lock (trylock only)
+ *
+ * ring_lock is only trylocked while state->lock is held; elsewhere,
+ * including tbv_dmabuf_stop_rail() under rx_lock, it is a blocking lock.
+ *
+ * No nesting was observed for dmabuf_engine.tx_lock, cache_lock,
+ * submit_lock, credit_lock or progress_lock. The full module order is in
+ * verbs_internal.h.
+ */
 #define pr_fmt(fmt) "thunderbolt_ibverbs dmabuf: " fmt
 
 #include <linux/dma-buf.h>
@@ -18,91 +32,81 @@
 #include <linux/slab.h>
 #include <linux/thunderbolt.h>
 #include <linux/timekeeping.h>
+#include <linux/utsname.h>
 #include <rdma/ib_umem.h>
 #include <rdma/ib_verbs.h>
 
+#include "../proto/dmabuf_tx_fsm.h"
 #include "tbv.h"
 #include "verbs_dmabuf.h"
 #include "verbs_internal.h"
 #include "verbs_control.h"
 #include "perf.h"
 
-static bool dmabuf_verbs;
+static bool dmabuf_verbs = true;
 module_param(dmabuf_verbs, bool, 0444);
 MODULE_PARM_DESC(dmabuf_verbs,
-	"Native descriptor verbs with DMA-BUF MRs and USB4 control; requires register_verbs=1");
-
-static bool dmabuf_index = true;
-module_param(dmabuf_index, bool, 0444);
-MODULE_PARM_DESC(dmabuf_index, "Index DMA-BUF frame addresses once per NHI attachment");
+	"Native descriptor verbs with DMA-BUF MRs and USB4 control (default: 1; set 0 for native framed mode)");
 
 /* Optional bounded progress for NHIs whose completion IRQ can be missed.
  * Use the ordinary serialized ring worker; never consume descriptors here. */
 static uint dmabuf_poll_us;
+static bool dmabuf_poll_control;
+#ifdef TBV_DEV_PARAMS
 module_param(dmabuf_poll_us, uint, 0444);
 MODULE_PARM_DESC(dmabuf_poll_us,
 	"Descriptor ring progress interval in microseconds; 0 keeps IRQ/10ms watchdog behavior");
 
-static bool dmabuf_poll_control;
 module_param(dmabuf_poll_control, bool, 0444);
 MODULE_PARM_DESC(dmabuf_poll_control,
 	"Also progress existing XDomain control rings while a verbs QP exists; requires dmabuf_poll_us");
+#endif
 
 /*
- * Opt-in for the AMD 158d/158e NHI ring ABI. The tb_ring layout is checked at
- * build time; it was qualified on Linux 7.2.6 (Ubuntu, Framework Desktop) and
- * 7.2.11 (Fedora, Sixunited AXB35 / Bosgame M5). Other kernels compile it out.
+ * Opt-in for the AMD 158d/158e NHI ring ABI. kernel/compat/tb_ring_layout.c
+ * probes the tb_ring and tb_nhi layout at build time and defines
+ * TBV_TB_RING_LAYOUT only when it matches; any other layout, including a
+ * lockdep kernel where tb_ring.lock_key is not empty, compiles the path out.
+ * It was qualified on Linux 7.2.6 (Ubuntu, Framework Desktop), 7.2.11
+ * (Fedora, Sixunited AXB35 / Bosgame M5) and 7.3.3 (Fedora, Bosgame M5);
+ * other kernels with a matching layout warn at load.
  */
-#if defined(CONFIG_X86_64) && LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0) && \
-	LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
+#if defined(CONFIG_X86_64) && defined(TBV_TB_RING_LAYOUT)
 #define TBV_BULK_NHI_ABI 1
 #endif
 static bool dmabuf_batch_doorbell;
-module_param(dmabuf_batch_doorbell, bool, 0444);
-MODULE_PARM_DESC(dmabuf_batch_doorbell,
-	"Publish a data-ring descriptor group with one MMIO doorbell on AMD 158d/158e NHIs (Linux 7.2.x)");
-static uint dmabuf_post_burst = 16;
-module_param(dmabuf_post_burst, uint, 0444);
-MODULE_PARM_DESC(dmabuf_post_burst, "Frames posted per rail turn, 1..512; default 16");
+static char *dmabuf_batch_doorbell_mode = "auto";
+static uint dmabuf_post_burst;
 static atomic64_t dmabuf_bulk_calls, dmabuf_bulk_frames, dmabuf_bulk_fallback;
 static atomic64_t dmabuf_progress_ticks, dmabuf_progress_skipped;
-static bool dmabuf_coalesce_copy;
+static bool dmabuf_coalesce_copy = true;
+static atomic64_t dmabuf_copy_chunks, dmabuf_copy_bytes;
+static bool dmabuf_reuse_buffers = true;
+static atomic64_t dmabuf_cache_hits, dmabuf_cache_misses, dmabuf_cache_bytes;
+static atomic64_t dmabuf_cancel_unposted, dmabuf_cancel_drained, dmabuf_cancel_stopped;
+static atomic64_t dmabuf_cancel_rx_drained, dmabuf_cancel_rx_stopped;
+static atomic64_t dmabuf_host_tx_frames, dmabuf_host_rx_frames;
+static bool dmabuf_credits = true;
+static uint dmabuf_credit_max = SZ_1M;
+
+#ifdef TBV_DEV_PARAMS
+module_param_named(dmabuf_batch_doorbell, dmabuf_batch_doorbell_mode, charp, 0444);
+MODULE_PARM_DESC(dmabuf_batch_doorbell,
+	"Publish a data-ring descriptor group with one MMIO doorbell on AMD 158d/158e NHIs: auto, 1/on, or 0/off (default: auto)");
+module_param(dmabuf_post_burst, uint, 0444);
+MODULE_PARM_DESC(dmabuf_post_burst, "Frames posted per rail turn, 1..512; 0 selects 128 with bulk doorbell, 16 otherwise (default: 0)");
 module_param(dmabuf_coalesce_copy, bool, 0444);
 MODULE_PARM_DESC(dmabuf_coalesce_copy,
-	"Copy each host-staged TX lane once instead of once per 4 KiB frame");
-static atomic64_t dmabuf_copy_chunks, dmabuf_copy_bytes;
-static bool dmabuf_reuse_buffers;
+	"Copy each host-staged TX lane once instead of once per 4 KiB frame (default: 1)");
 module_param(dmabuf_reuse_buffers, bool, 0444);
 MODULE_PARM_DESC(dmabuf_reuse_buffers,
-	"Cache one drained descriptor/staging batch per rail and direction (opt-in)");
-static atomic64_t dmabuf_cache_hits, dmabuf_cache_misses, dmabuf_cache_bytes;
-static atomic64_t dmabuf_host_tx_frames, dmabuf_host_rx_frames;
-
-static bool dmabuf_profile;
-module_param(dmabuf_profile, bool, 0444);
-MODULE_PARM_DESC(dmabuf_profile, "Collect descriptor verbs phase timings in debugfs summary");
-
-static bool dmabuf_rx_eager = true;
-module_param(dmabuf_rx_eager, bool, 0444);
-MODULE_PARM_DESC(dmabuf_rx_eager, "Reap RX on the final DMA callback instead of waiting for STATUS");
-
-static bool dmabuf_parallel_post = true;
-module_param(dmabuf_parallel_post, bool, 0444);
-MODULE_PARM_DESC(dmabuf_parallel_post, "Post large descriptor batches concurrently on distinct NHIs");
-
-static bool dmabuf_credits;
+	"Cache one drained descriptor/staging batch per rail and direction (default: 1)");
 module_param(dmabuf_credits, bool, 0444);
 MODULE_PARM_DESC(dmabuf_credits,
-	"Pre-arm the next GPU SEND receive WQE so the peer can skip PREPARE; requires dmabuf_push_done=1 and dmabuf_control_ring=0");
-
-static bool dmabuf_direct_post = true;
-module_param(dmabuf_direct_post, bool, 0444);
-MODULE_PARM_DESC(dmabuf_direct_post,
-	"With credits, post an idle engine's credited SEND from ibv_post_send instead of the TX worker");
-
-static uint dmabuf_credit_max = SZ_1M;
+	"Pre-arm the next SEND receive WQE so the peer can skip PREPARE (default: 1)");
 module_param(dmabuf_credit_max, uint, 0444);
 MODULE_PARM_DESC(dmabuf_credit_max, "Largest SEND length a credit pre-arms, in bytes");
+#endif
 
 enum tbv_dmabuf_credit_counter {
 	CREDIT_GRANTED, CREDIT_COMMITTED, CREDIT_ADOPTED, CREDIT_RELEASED,
@@ -123,72 +127,18 @@ static void tbv_dmabuf_credit_count(enum tbv_dmabuf_credit_counter counter)
 	atomic64_inc(&dmabuf_credit_counters[counter]);
 }
 
-enum tbv_dmabuf_phase {
-	TBV_DMABUF_QUEUE,
-	TBV_DMABUF_JOB,
-	TBV_DMABUF_TX_BUILD,
-	TBV_DMABUF_PREPARE_TIME,
-	TBV_DMABUF_TX_POST,
-	TBV_DMABUF_TX_WAIT,
-	TBV_DMABUF_STATUS_TIME,
-	TBV_DMABUF_TX_RELEASE,
-	TBV_DMABUF_TX_FINISH,
-	TBV_DMABUF_RX_BUILD,
-	TBV_DMABUF_RX_POST,
-	TBV_DMABUF_RX_REAP,
-	TBV_DMABUF_RX_RELEASE,
-	TBV_DMABUF_PREPARE_WAIT,
-	TBV_DMABUF_RNR_WAIT,
-	TBV_DMABUF_STATUS_WAIT,
-	TBV_DMABUF_DONE_WAIT,
-	TBV_DMABUF_PHASE_COUNT,
-};
-
-static const char * const dmabuf_phase_names[] = {
-	"queue", "job", "tx_build", "prepare", "tx_post", "tx_wait", "status",
-	"tx_release", "tx_finish", "rx_build", "rx_post", "rx_reap", "rx_release",
-	"prepare_wait", "rnr_wait", "status_wait", "done_wait",
-};
-
-static struct {
-	atomic64_t calls;
-	atomic64_t ns;
-	atomic64_t max_ns;
-} dmabuf_timings[TBV_DMABUF_PHASE_COUNT];
-
-static u64 tbv_dmabuf_clock(void)
-{
-	return dmabuf_profile ? ktime_get_ns() : 0;
-}
-
-static void tbv_dmabuf_record(enum tbv_dmabuf_phase phase, u64 start)
-{
-	u64 ns, old;
-
-	if (!start)
-		return;
-	ns = ktime_get_ns() - start;
-	atomic64_inc(&dmabuf_timings[phase].calls);
-	atomic64_add(ns, &dmabuf_timings[phase].ns);
-	old = atomic64_read(&dmabuf_timings[phase].max_ns);
-	while (old < ns) {
-		u64 previous = atomic64_cmpxchg(&dmabuf_timings[phase].max_ns, old, ns);
-
-		if (previous == old)
-			break;
-		old = previous;
-	}
-}
-
 void tbv_dmabuf_debugfs_show(struct seq_file *s)
 {
 	u32 i;
 
 	seq_printf(s, "dmabuf_verbs: %u\n", dmabuf_verbs);
-	seq_printf(s, "dmabuf_index: %u\n", dmabuf_index);
-	seq_printf(s, "dmabuf_profile: %u\n", dmabuf_profile);
 	seq_printf(s, "dmabuf_reuse_buffers: %u\n", dmabuf_reuse_buffers);
 	seq_printf(s, "dmabuf_cache_hits: %lld\n", atomic64_read(&dmabuf_cache_hits));
+	seq_printf(s, "dmabuf_cancel_unposted: %lld\n", atomic64_read(&dmabuf_cancel_unposted));
+	seq_printf(s, "dmabuf_cancel_drained: %lld\n", atomic64_read(&dmabuf_cancel_drained));
+	seq_printf(s, "dmabuf_cancel_stopped: %lld\n", atomic64_read(&dmabuf_cancel_stopped));
+	seq_printf(s, "dmabuf_cancel_rx_drained: %lld\n", atomic64_read(&dmabuf_cancel_rx_drained));
+	seq_printf(s, "dmabuf_cancel_rx_stopped: %lld\n", atomic64_read(&dmabuf_cancel_rx_stopped));
 	seq_printf(s, "dmabuf_cache_misses: %lld\n", atomic64_read(&dmabuf_cache_misses));
 	seq_printf(s, "dmabuf_cache_bytes: %lld\n", atomic64_read(&dmabuf_cache_bytes));
 	seq_printf(s, "dmabuf_host_tx_frames: %lld\n", atomic64_read(&dmabuf_host_tx_frames));
@@ -203,26 +153,13 @@ void tbv_dmabuf_debugfs_show(struct seq_file *s)
 	seq_printf(s, "dmabuf_bulk_fallback: %lld\n", atomic64_read(&dmabuf_bulk_fallback));
 	seq_printf(s, "dmabuf_progress_ticks: %lld\n", atomic64_read(&dmabuf_progress_ticks));
 	seq_printf(s, "dmabuf_progress_skipped: %lld\n", atomic64_read(&dmabuf_progress_skipped));
-	seq_printf(s, "dmabuf_rx_eager: %u\n", dmabuf_rx_eager);
-	seq_printf(s, "dmabuf_parallel_post: %u\n", dmabuf_parallel_post);
 	seq_printf(s, "dmabuf_control_ring: %u\n", tbv_control_enabled());
 	seq_printf(s, "dmabuf_push_done: %u\n", tbv_control_push_enabled());
 	seq_printf(s, "dmabuf_credits: %u\n", tbv_dmabuf_credits_enabled());
 	seq_printf(s, "dmabuf_credit_max: %u\n", dmabuf_credit_max);
-	seq_printf(s, "dmabuf_direct_post: %u\n", dmabuf_direct_post);
 	for (i = 0; i < CREDIT_COUNTERS; i++)
 		seq_printf(s, "dmabuf_credit_%s: %lld\n", dmabuf_credit_names[i],
 			   atomic64_read(&dmabuf_credit_counters[i]));
-	if (!dmabuf_profile)
-		return;
-	for (i = 0; i < TBV_DMABUF_PHASE_COUNT; i++) {
-		seq_printf(s, "dmabuf_%s_calls: %lld\n", dmabuf_phase_names[i],
-			   atomic64_read(&dmabuf_timings[i].calls));
-		seq_printf(s, "dmabuf_%s_ns: %lld\n", dmabuf_phase_names[i],
-			   atomic64_read(&dmabuf_timings[i].ns));
-		seq_printf(s, "dmabuf_%s_max_ns: %lld\n", dmabuf_phase_names[i],
-			   atomic64_read(&dmabuf_timings[i].max_ns));
-	}
 }
 
 struct tbv_dmabuf_page {
@@ -297,6 +234,9 @@ struct tbv_dmabuf_batch {
 	u32 count;
 	bool submitted;
 	bool tx;
+	/* tbv_dmabuf_cancel() was called for this batch's WR (tx_lock): no new
+	 * PREPARE; armed frames are still posted and drained. */
+	bool canceled;
 	struct tbv_perf_id perf;
 	u64 perf_dma_done_ns;
 };
@@ -310,7 +250,6 @@ struct tbv_dmabuf_job {
 	u8 retries;
 	u8 rnr_retries;
 	unsigned long timeout;
-	u64 queued_ns;
 	u64 perf_queued_ns;
 	struct tbv_perf_id perf;
 	/* Frames point back at their batch, so it lives with the WR. */
@@ -345,6 +284,8 @@ struct tbv_dmabuf_rx {
 	struct tbv_control *credit_ctrl;
 	unsigned long deadline;
 	unsigned long release_deadline;
+	/* When an armed batch whose WR died stops waiting for its frames. */
+	unsigned long cancel_deadline;
 	u32 next_offset;
 	int status;
 	int last_status;
@@ -542,7 +483,6 @@ static int tbv_dmabuf_address(struct tbv_dmabuf_mr *mr, struct device *dev,
 			      u64 offset, u32 bytes, dma_addr_t *address)
 {
 	struct tbv_dmabuf_mapping *map = NULL;
-	struct scatterlist *sg;
 	u64 skip;
 	u64 perf_attach = 0;
 	u32 i;
@@ -585,18 +525,16 @@ static int tbv_dmabuf_address(struct tbv_dmabuf_mr *mr, struct device *dev,
 			goto out;
 		}
 		map->dev = get_device(dev);
-		if (dmabuf_index) {
-			ret = tbv_dmabuf_index_map(mr, map);
-			if (ret) {
-				kvfree(map->pages);
-				map->pages = NULL;
-				dma_buf_unmap_attachment_unlocked(map->attach, map->sgt,
-							 DMA_BIDIRECTIONAL);
-				dma_buf_detach(map->attach->dmabuf, map->attach);
-				put_device(map->dev);
-				memset(map, 0, sizeof(*map));
-				goto out;
-			}
+		ret = tbv_dmabuf_index_map(mr, map);
+		if (ret) {
+			kvfree(map->pages);
+			map->pages = NULL;
+			dma_buf_unmap_attachment_unlocked(map->attach, map->sgt,
+						 DMA_BIDIRECTIONAL);
+			dma_buf_detach(map->attach->dmabuf, map->attach);
+			put_device(map->dev);
+			memset(map, 0, sizeof(*map));
+			goto out;
 		}
 	}
 	if (map->pages) {
@@ -606,30 +544,13 @@ static int tbv_dmabuf_address(struct tbv_dmabuf_mr *mr, struct device *dev,
 			*address = page->address;
 			ret = 0;
 		}
-		goto out;
-	}
-	for_each_sgtable_dma_sg(map->sgt, sg, i) {
-		u64 a;
-
-		if (skip >= sg_dma_len(sg)) {
-			skip -= sg_dma_len(sg);
-			continue;
-		}
-		/* An NHI descriptor cannot cross an SG entry. */
-		if (bytes > sg_dma_len(sg) - skip ||
-		    check_add_overflow((u64)sg_dma_address(sg), skip, &a) ||
-		    a > ~(dma_addr_t)0 || bytes - 1 > ~(dma_addr_t)0 - a)
-			break;
-		*address = a;
-		ret = 0;
-		break;
 	}
 out:
 	mutex_unlock(&mr->lock);
 	if (perf_attach) {
 		struct tbv_perf_id id = { .bytes = mr->length };
 
-		tbv_perf_span(&id, "mr_attach_index", perf_attach, ret, dmabuf_index);
+		tbv_perf_span(&id, "mr_attach_index", perf_attach, ret, 1);
 	}
 	return ret;
 }
@@ -777,10 +698,8 @@ int tbv_dmabuf_quiesce_rail(struct tbv_rail *rail)
 
 static void tbv_dmabuf_batch_drop(struct tbv_dmabuf_batch *batch, bool abort)
 {
-	u64 start = tbv_dmabuf_clock();
 	u64 perf_start = tbv_perf_clock();
 	struct tbv_perf_id perf = batch->perf;
-	bool tx = batch->tx;
 	u32 i;
 
 	for (i = 0; i < batch->count; i++) {
@@ -814,29 +733,69 @@ static void tbv_dmabuf_batch_drop(struct tbv_dmabuf_batch *batch, bool abort)
 	if (dmabuf_poll_us && batch->submitted)
 		atomic_dec(&dmabuf_engine.progress_batches);
 	memset(batch, 0, sizeof(*batch));
-	tbv_dmabuf_record(tx ? TBV_DMABUF_TX_RELEASE : TBV_DMABUF_RX_RELEASE, start);
 	tbv_perf_span(&perf, "batch_release", perf_start, abort ? -ECANCELED : 0, 0);
 }
 
+static void tbv_dmabuf_batch_kick(struct tbv_dmabuf_batch *batch, bool tx);
+
+/* How long a canceled WR's posted frames may take to leave the rings. */
+#define TBV_DMABUF_CANCEL_DRAIN_MS 200
+
+/* Waits for a posted batch's DMA without stopping its rings. True only if all
+ * of its frames completed without error. */
+static bool tbv_dmabuf_batch_drain(struct tbv_dmabuf_batch *batch,
+				   unsigned long deadline)
+{
+	while (atomic_read(&batch->pending) && !atomic_read(&batch->error) &&
+	       time_before(jiffies, deadline))
+		if (!wait_event_timeout(batch->wait, !atomic_read(&batch->pending) ||
+				atomic_read(&batch->error), msecs_to_jiffies(10)))
+			tbv_dmabuf_batch_kick(batch, batch->tx);
+	return !atomic_read(&batch->pending) && !atomic_read(&batch->error);
+}
+
+/*
+ * QP destroy/flush. Stopping the rings mid-batch quarantines both rails until
+ * the module is reloaded, so a canceled batch is finished instead: one the
+ * receiver has not armed yet is never posted; once armed (READY or a credit's
+ * COMMIT) the worker posts it anyway and lets it drain, bounded by
+ * TBV_DMABUF_CANCEL_DRAIN_MS. QP destroy waits for the worker, which keeps the
+ * buffer valid. A batch already posted is waited for here; only one that does
+ * not drain is stopped.
+ */
 void tbv_dmabuf_cancel(void *context)
 {
+	struct tbv_dmabuf_batch *batch;
 	u32 i;
 
 	if (!dmabuf_verbs)
 		return;
 	mutex_lock(&dmabuf_engine.tx_lock);
-	if (dmabuf_engine.active_context == context && dmabuf_engine.active_batch)
-		for (i = 0; i < dmabuf_engine.active_batch->count; i++) {
-			WRITE_ONCE(dmabuf_engine.active_batch->lanes[i].rail->dmabuf_quarantine_reason, 2);
-			tbv_dmabuf_stop_rail(dmabuf_engine.active_batch->lanes[i].rail);
-		}
+	batch = dmabuf_engine.active_batch;
+	if (dmabuf_engine.active_context != context || !batch)
+		goto out;
+	WRITE_ONCE(batch->canceled, true);
+	if (!batch->submitted) {
+		atomic64_inc(&dmabuf_cancel_unposted);
+		goto out;
+	}
+	if (tbv_dmabuf_batch_drain(batch, jiffies +
+				   msecs_to_jiffies(TBV_DMABUF_CANCEL_DRAIN_MS))) {
+		atomic64_inc(&dmabuf_cancel_drained);
+		goto out;
+	}
+	atomic64_inc(&dmabuf_cancel_stopped);
+	for (i = 0; i < batch->count; i++) {
+		WRITE_ONCE(batch->lanes[i].rail->dmabuf_quarantine_reason, 2);
+		tbv_dmabuf_stop_rail(batch->lanes[i].rail);
+	}
+out:
 	mutex_unlock(&dmabuf_engine.tx_lock);
 }
 
 bool tbv_dmabuf_rail_ready(struct tbv_rail *rail)
 {
-	return rail->peer->backend == TBV_BACKEND_NATIVE &&
-		!READ_ONCE(rail->removing) && !READ_ONCE(rail->rings_stopped) &&
+	return !READ_ONCE(rail->removing) && !READ_ONCE(rail->rings_stopped) &&
 		rail->peer->remote_host_known && tbv_rail_data_ready(rail) &&
 		(!tbv_control_required(rail->peer) || tbv_control_ready(rail->peer));
 }
@@ -899,8 +858,7 @@ static void tbv_dmabuf_complete(struct tb_ring *ring, struct ring_frame *frame,
 		wake_up_all(&f->batch->wait);
 		/* Reaping may drain ring callbacks and take the RX mutex. Keep it
 		 * off this callback's ring worker; STATUS still confirms placement. */
-		if (!ring->is_tx && (dmabuf_rx_eager || tbv_control_enabled() ||
-				     tbv_control_push_enabled()))
+		if (!ring->is_tx)
 			queue_work(system_highpri_wq, &dmabuf_engine.rx_complete_work);
 	}
 }
@@ -1074,6 +1032,11 @@ struct tbv_bulk_desc {
 static int tbv_dmabuf_post_bulk(struct tbv_dmabuf_lane *lane, bool tx,
 			       u32 first, u32 count)
 {
+#ifndef TBV_BULK_NHI_ABI
+	if (!dmabuf_batch_doorbell || count < 2)
+		return -EAGAIN;
+	return -EOPNOTSUPP;
+#else
 	struct tb_ring *ring = tx ? lane->rail->path.tx_ring : lane->rail->path.rx_ring;
 	struct tbv_bulk_desc *descs;
 	struct pci_dev *pdev;
@@ -1081,16 +1044,13 @@ static int tbv_dmabuf_post_bulk(struct tbv_dmabuf_lane *lane, bool tx,
 	u32 n, head, available;
 	void __iomem *doorbell;
 
-	if (!dmabuf_batch_doorbell || count < 2)
-		return -EAGAIN;
-#ifndef TBV_BULK_NHI_ABI
-	return -EOPNOTSUPP;
-#else
 	BUILD_BUG_ON(sizeof(struct tbv_bulk_desc) != 16);
 	BUILD_BUG_ON(sizeof(struct tb_ring) != 184);
 	BUILD_BUG_ON(offsetof(struct tb_ring, descriptors) != 32);
 	BUILD_BUG_ON(offsetof(struct tb_ring, in_flight) != 64);
-#endif
+
+	if (!dmabuf_batch_doorbell || count < 2)
+		return -EAGAIN;
 	if (first > lane->count || count > lane->count - first)
 		return -EINVAL;
 	if (!dev_is_pci(ring->nhi->dev))
@@ -1161,6 +1121,7 @@ static int tbv_dmabuf_post_bulk(struct tbv_dmabuf_lane *lane, bool tx,
 fallback:
 	atomic64_inc(&dmabuf_bulk_fallback);
 	return -EAGAIN;
+#endif
 }
 
 static int tbv_dmabuf_lane_post(struct tbv_dmabuf_lane *lane, bool tx,
@@ -1290,6 +1251,9 @@ static void tbv_dmabuf_progress_stop(void)
  * The NHI ABI is the same pinned, opt-in ABI as bulk publication above. */
 static bool tbv_dmabuf_ring_ready(struct tb_ring *ring)
 {
+#ifndef TBV_BULK_NHI_ABI
+	return true;
+#else
 	struct tbv_bulk_desc *descs;
 	struct pci_dev *pdev;
 	unsigned long flags;
@@ -1318,6 +1282,7 @@ static bool tbv_dmabuf_ring_ready(struct tb_ring *ring)
 	}
 	spin_unlock_irqrestore(&ring->lock, flags);
 	return ready;
+#endif
 }
 
 /* Hop zero belongs to the kernel XDomain control channel. Its ring pointers
@@ -1353,8 +1318,6 @@ static void tbv_dmabuf_progress_work(struct work_struct *work)
 	list_for_each_entry(peer, &state->peers, node) {
 		struct tbv_rail *rail;
 
-		if (peer->backend != TBV_BACKEND_NATIVE)
-			continue;
 		list_for_each_entry(rail, &peer->rails, node) {
 			if (!mutex_trylock(&dmabuf_engine.ring_lock)) {
 				atomic64_inc(&dmabuf_progress_skipped);
@@ -1425,7 +1388,7 @@ static int tbv_dmabuf_batch_post(struct tbv_dmabuf_batch *batch, bool tx)
 			tbv_dmabuf_progress_start();
 		}
 	}
-	if (!dmabuf_parallel_post || groups < 2 || frames < 128) {
+	if (groups < 2 || frames < 128) {
 		for (i = 0; i < batch->count; i++) {
 			ret = tbv_dmabuf_lane_post(&batch->lanes[i], tx, 0,
 						 batch->lanes[i].count);
@@ -1521,6 +1484,8 @@ static void tbv_dmabuf_rx_finish(int status)
 	tbv_dmabuf_batch_drop(&rx->batch, !!status);
 	if (rx->state == TBV_DMABUF_RX_ARMED)
 		rx->state = TBV_DMABUF_RX_OPEN;
+	/* tbv_dmabuf_cancel_recv() waits for an armed batch to end. */
+	wake_up_all(&dmabuf_engine.rx_wait);
 	start = tbv_perf_clock();
 	if (tbv_dmabuf_rx_active(rx))
 		status = rx->buffer.finish(rx->buffer.context, status);
@@ -1569,6 +1534,20 @@ void tbv_dmabuf_cancel_recv(void *owner)
 		if (rx->state == TBV_DMABUF_RX_SPECULATIVE && rx->buffer.owner == owner)
 			tbv_dmabuf_spec_drop(true);
 	}
+	if (rx->state == TBV_DMABUF_RX_ARMED && rx->buffer.owner == owner) {
+		/* READY told the sender to post into these descriptors, and it
+		 * does even for a canceled WR. Canceling them instead stops both
+		 * rails until reload: let the batch land, bounded like a sender's
+		 * drain. The QP and its MR outlive this wait. */
+		mutex_unlock(&dmabuf_engine.rx_lock);
+		wait_event_timeout(dmabuf_engine.rx_wait,
+			READ_ONCE(rx->state) != TBV_DMABUF_RX_ARMED ||
+			READ_ONCE(rx->buffer.owner) != owner,
+			msecs_to_jiffies(TBV_DMABUF_CANCEL_DRAIN_MS));
+		mutex_lock(&dmabuf_engine.rx_lock);
+		atomic64_inc(rx->state == TBV_DMABUF_RX_ARMED && rx->buffer.owner == owner ?
+			     &dmabuf_cancel_rx_stopped : &dmabuf_cancel_rx_drained);
+	}
 	if (tbv_dmabuf_rx_active(rx) && rx->buffer.owner == owner)
 		tbv_dmabuf_rx_finish(-ECANCELED);
 	mutex_unlock(&dmabuf_engine.rx_lock);
@@ -1611,6 +1590,7 @@ static int tbv_dmabuf_rx_reap_impl(void)
 	} else {
 		tbv_dmabuf_batch_drop(&rx->batch, false);
 		rx->state = TBV_DMABUF_RX_OPEN;
+		wake_up_all(&dmabuf_engine.rx_wait);
 		tbv_dmabuf_rx_notify(TBV_DMABUF_DONE);
 	}
 	return TBV_DMABUF_DONE;
@@ -1621,11 +1601,9 @@ fail:
 
 static int tbv_dmabuf_rx_reap(void)
 {
-	u64 start = tbv_dmabuf_clock();
 	u64 perf_start = tbv_perf_clock();
 	int ret = tbv_dmabuf_rx_reap_impl();
 
-	tbv_dmabuf_record(TBV_DMABUF_RX_REAP, start);
 	tbv_perf_wire(&dmabuf_engine.rx.request, false, "rx_reap", perf_start, ret, 0);
 	return ret;
 }
@@ -1728,6 +1706,7 @@ static void tbv_dmabuf_spec_adopt(const struct tbv_dmabuf_wire *m, int deferred)
 	rx->deadline = jiffies + msecs_to_jiffies(30000);
 	tbv_control_put(rx->credit_ctrl);
 	rx->credit_ctrl = NULL;
+	rx->cancel_deadline = 0;
 	rx->state = TBV_DMABUF_RX_ARMED;
 	wake_up_all(&dmabuf_engine.rx_wait);
 }
@@ -2002,7 +1981,6 @@ static int tbv_dmabuf_rx_prepare(struct tbv_state *state,
 				 struct tbv_dmabuf_wire *m)
 {
 	struct tbv_dmabuf_rx *rx = &dmabuf_engine.rx;
-	u64 start;
 	u64 perf_start = tbv_perf_clock();
 	u32 i, j;
 	int ret;
@@ -2093,18 +2071,15 @@ static int tbv_dmabuf_rx_prepare(struct tbv_state *state,
 	}
 	rx->request = *m;
 	rx->deadline = jiffies + msecs_to_jiffies(30000);
-	start = tbv_dmabuf_clock();
 	ret = tbv_dmabuf_batch_alloc(&rx->batch, m, &rx->buffer, false);
-	tbv_dmabuf_record(TBV_DMABUF_RX_BUILD, start);
 	if (ret)
 		goto fail;
-	start = tbv_dmabuf_clock();
 	perf_start = tbv_perf_clock();
 	ret = tbv_dmabuf_batch_post(&rx->batch, false);
-	tbv_dmabuf_record(TBV_DMABUF_RX_POST, start);
 	tbv_perf_wire(m, false, "batch_post", perf_start, ret, 0);
 	if (ret)
 		goto fail;
+	rx->cancel_deadline = 0;
 	rx->state = TBV_DMABUF_RX_ARMED;
 	mod_delayed_work(system_unbound_wq, &dmabuf_engine.rx_watchdog,
 			 msecs_to_jiffies(10));
@@ -2117,13 +2092,30 @@ fail:
 	return ret;
 }
 
+/*
+ * The WR behind an active RX died (QP destroyed or in error). An armed batch's
+ * sender was told READY and posts its frames even for a canceled WR, so wait
+ * for them as QP destroy does in tbv_dmabuf_cancel_recv: canceling them stops
+ * both rails until reload. Nothing is in flight otherwise.
+ */
+static bool tbv_dmabuf_rx_cancel_due(struct tbv_dmabuf_rx *rx)
+{
+	if (rx->state != TBV_DMABUF_RX_ARMED || atomic_read(&rx->batch.error))
+		return true;
+	if (!rx->cancel_deadline)
+		rx->cancel_deadline = (jiffies +
+			msecs_to_jiffies(TBV_DMABUF_CANCEL_DRAIN_MS)) ?: 1;
+	return time_after_eq(jiffies, rx->cancel_deadline);
+}
+
 static void tbv_dmabuf_rx_watch(struct work_struct *work)
 {
 	struct tbv_dmabuf_rx *rx = &dmabuf_engine.rx;
 
 	mutex_lock(&dmabuf_engine.rx_lock);
 	if (tbv_dmabuf_rx_active(rx)) {
-		if (!rx->buffer.alive(rx->buffer.context))
+		if (!rx->buffer.alive(rx->buffer.context) &&
+		    tbv_dmabuf_rx_cancel_due(rx))
 			tbv_dmabuf_rx_finish(-ECANCELED);
 		else if (time_after_eq(jiffies, rx->deadline))
 			tbv_dmabuf_rx_finish(-ETIMEDOUT);
@@ -2216,7 +2208,6 @@ static void tbv_dmabuf_credit_notified(struct tbv_state *state,
 	mutex_lock(&state->lock);
 	list_for_each_entry(peer, &state->peers, node) {
 		if ((source && peer->xd != source) ||
-		    peer->backend != TBV_BACKEND_NATIVE ||
 		    !peer->remote_host_known || !peer->xd->remote_uuid ||
 		    memcmp(peer->remote_host_id, m->src_host, 16) ||
 		    memcmp(peer->xd->remote_uuid, m->src_domain, 16))
@@ -2277,7 +2268,6 @@ int tbv_dmabuf_handle_packet(struct tbv_state *state,
 	mutex_lock(&state->lock);
 	list_for_each_entry(peer, &state->peers, node) {
 		if ((source && peer->xd != source) ||
-		    peer->backend != TBV_BACKEND_NATIVE ||
 		    !peer->remote_host_known || !peer->xd->remote_uuid ||
 		    memcmp(peer->remote_host_id, m.src_host, 16) ||
 		    memcmp(peer->xd->remote_uuid, m.src_domain, 16))
@@ -2318,19 +2308,14 @@ int tbv_dmabuf_handle_packet(struct tbv_state *state,
 static int tbv_dmabuf_exchange(struct tbv_peer *peer, struct tbv_ctrl_pending *pending,
 			       const struct tbv_dmabuf_wire *m, u32 timeout_ms)
 {
-	u64 start;
 	u64 perf_start = tbv_perf_clock();
 	int ret;
 
-	start = tbv_dmabuf_clock();
 	if (pending) {
 		ret = tbv_control_exchange(pending, m, timeout_ms);
 	} else {
 		ret = tbv_control_xdomain_exchange(peer, m, timeout_ms);
 	}
-	if (m->op == TBV_DMABUF_PREPARE || m->op == TBV_DMABUF_STATUS)
-		tbv_dmabuf_record(m->op == TBV_DMABUF_PREPARE ?
-			TBV_DMABUF_PREPARE_TIME : TBV_DMABUF_STATUS_TIME, start);
 	if (ret < 0) {
 		pr_debug("control exchange op=%u token=%llu transport=%d\n",
 			 m->op, m->token, ret);
@@ -2404,7 +2389,7 @@ void tbv_dmabuf_credit_received(struct tbv_peer *peer,
 	unsigned long flags;
 	bool settle = false;
 
-	if (!tbv_dmabuf_credits_enabled() || !READ_ONCE(peer->remote_dmabuf_credit))
+	if (!tbv_dmabuf_credits_enabled())
 		return;
 	spin_lock_irqsave(&dmabuf_engine.credit_lock, flags);
 	c = tbv_dmabuf_credit_slot(m->dst_host, true);
@@ -2608,251 +2593,357 @@ static void tbv_dmabuf_settle_work(struct work_struct *work)
 		tbv_dmabuf_credit_settle(dmabuf_engine.state, hosts[i], NULL);
 }
 
-static int tbv_dmabuf_tx(struct tbv_dmabuf_job *job)
+struct tbv_dmabuf_tx_ctx {
+	struct tbv_dmabuf_job *job;
+	struct tbv_peer *peer;
+	struct tbv_ctrl_pending *pending;
+	struct tbv_dmabuf_wire m;
+	struct tbv_dmabuf_tx_fsm fsm;
+	unsigned long deadline;
+	u64 batch_start;
+	u32 offset;
+	u32 credit;
+	bool fast;
+	bool credits;
+};
+
+static enum tbv_dmabuf_tx_event tbv_dmabuf_tx_build(struct tbv_dmabuf_tx_ctx *c)
 {
-	struct tbv_dmabuf_wire m = {};
+	struct tbv_dmabuf_job *job = c->job;
 	struct tbv_dmabuf_batch *batch = &job->batch;
-	struct tbv_peer *peer = job->route->peer;
-	struct tbv_ctrl_pending *pending = NULL;
-	bool fast = tbv_control_required(peer);
-	bool credits = fast && tbv_dmabuf_credits_enabled() &&
-		READ_ONCE(peer->remote_dmabuf_credit) &&
-		tbv_control_xdomain_required(peer);
-	u32 offset = 0;
-	int ret = 0;
+	u64 perf_start = tbv_perf_clock();
+	int ret;
 
-	if (job->posted) {
-		m = job->wire;
-		pending = job->pending;
-		goto prepared;
-	}
-	m.token = atomic64_inc_return(&dmabuf_engine.token);
-	if (!m.token)
-		return -EOVERFLOW;
-	m.hdr = job->hdr;
-	if (job->perf_queued_ns) {
-		job->perf = tbv_perf_wire_id(&m, true);
-		job->perf.wr_id = job->buffer.wr_id;
-		job->perf.bytes = job->hdr.length;
-	}
-	m.hdr.flags |= TBV_NATIVE_DATA_F_RAW_STREAM;
-	memcpy(m.src_host, job->state->native_host_id, 16);
-	memcpy(m.dst_host, peer->remote_host_id, 16);
-	memcpy(m.src_domain, peer->xd->local_uuid, 16);
-prepared:
-	do {
-		u64 start;
-		u64 perf_start, batch_start = tbv_perf_clock();
-		unsigned long deadline = jiffies + job->timeout * (job->retries + 1);
-		u32 rnr = 0, failures = 0, credit = 0;
-		bool remote_armed = false;
-
-		if (job->posted) {
-			/* tbv_dmabuf_tx_direct() sent COMMIT and posted the frames. */
-			job->posted = false;
-			deadline = job->deadline;
-			remote_armed = true;
-			ret = job->direct_ret;
-			goto posted;
-		}
-		memset(m.lanes, 0, sizeof(m.lanes));
-		perf_start = tbv_perf_clock();
-		mutex_lock(&dmabuf_engine.tx_lock);
-		dmabuf_engine.active_context = job->buffer.context;
-		dmabuf_engine.active_batch = batch;
-		ret = tbv_dmabuf_tx_paths(job, &m, batch);
-		tbv_perf_span(&job->perf, "tx_paths_lock", perf_start, ret, m.count);
-		if (ret) {
-			mutex_unlock(&dmabuf_engine.tx_lock);
-			goto drop;
-		}
-		m.offset = offset;
-		m.bytes = min_t(u32, job->hdr.length - offset,
-			m.count * TBV_DMABUF_BATCH_FRAMES * TBV_DMABUF_FRAME_BYTES);
-		start = tbv_dmabuf_clock();
-		ret = tbv_dmabuf_batch_alloc(batch, &m, &job->buffer, true);
-		tbv_dmabuf_record(TBV_DMABUF_TX_BUILD, start);
+	memset(c->m.lanes, 0, sizeof(c->m.lanes));
+	c->credit = 0;
+	mutex_lock(&dmabuf_engine.tx_lock);
+	dmabuf_engine.active_context = job->buffer.context;
+	dmabuf_engine.active_batch = batch;
+	ret = tbv_dmabuf_tx_paths(job, &c->m, batch);
+	tbv_perf_span(&job->perf, "tx_paths_lock", perf_start, ret, c->m.count);
+	if (ret) {
 		mutex_unlock(&dmabuf_engine.tx_lock);
-		if (ret)
-			goto drop;
-		/* Fill any credit this WR cannot use before PREPARE can reach
-		 * the receiver; a matching one replaces the PREPARE exchange. */
-		if (credits)
-			credit = tbv_dmabuf_credit_settle(job->state, m.dst_host,
-							  offset ? NULL : &m);
-		m.op = TBV_DMABUF_PREPARE;
-		if (fast) {
-			pending = tbv_control_open(peer, &m);
-			if (IS_ERR(pending)) {
-				ret = PTR_ERR(pending);
-				pending = NULL;
-				goto drop;
-			}
+		c->fsm.err = ret;
+		return TBV_DMABUF_TX_EV_BUILD_ERR;
+	}
+	c->m.offset = c->offset;
+	c->m.bytes = min_t(u32, job->hdr.length - c->offset,
+		c->m.count * TBV_DMABUF_BATCH_FRAMES * TBV_DMABUF_FRAME_BYTES);
+	ret = tbv_dmabuf_batch_alloc(batch, &c->m, &job->buffer, true);
+	mutex_unlock(&dmabuf_engine.tx_lock);
+	if (ret) {
+		c->fsm.err = ret;
+		return TBV_DMABUF_TX_EV_BUILD_ERR;
+	}
+	if (c->credits)
+		c->credit = tbv_dmabuf_credit_settle(job->state, c->m.dst_host,
+						     c->offset ? NULL : &c->m);
+	c->m.op = TBV_DMABUF_PREPARE;
+	if (c->fast) {
+		c->pending = tbv_control_open(c->peer, &c->m);
+		if (IS_ERR(c->pending)) {
+			c->fsm.err = PTR_ERR(c->pending);
+			c->pending = NULL;
+			return TBV_DMABUF_TX_EV_BUILD_ERR;
 		}
-		for (;;) {
-			if (credit) {
-				/* DONE is registered first; frames may precede COMMIT. */
-				m.op = TBV_DMABUF_COMMIT | TBV_DMABUF_REPLY;
-				m.credit = credit;
-				perf_start = tbv_perf_clock();
-				ret = tbv_control_notify(tbv_control_of(pending), &m);
-				tbv_perf_wire(&m, true, "credit_commit", perf_start, ret, credit);
-				m.op = TBV_DMABUF_PREPARE;
-				m.credit = 0;
-				if (ret)
-					goto drop;
-				ret = TBV_DMABUF_READY;
-				remote_armed = true;
-				break;
-			}
-			if (!job->buffer.alive(job->buffer.context)) {
-				ret = -ECANCELED;
-				break;
-			}
-			ret = tbv_dmabuf_exchange(peer, pending, &m,
-				clamp_t(u32, jiffies_to_msecs(job->timeout), 10, 1000));
-			if (ret == TBV_DMABUF_READY) {
-				if (tbv_control_reply_credit(pending))
-					tbv_dmabuf_credit_adopted(m.dst_host,
-						tbv_control_reply_credit(pending));
-				remote_armed = true;
-				break;
-			}
-			/* The receiver holds a credit for us: use or fill it. */
-			if (ret == TBV_DMABUF_BUSY && credits) {
-				credit = tbv_dmabuf_credit_settle(job->state, m.dst_host,
-								  offset ? NULL : &m);
-				if (credit)
-					continue;
-			}
-			if (ret == TBV_DMABUF_DONE)
-				break;
-			if (ret == TBV_DMABUF_RNR) {
-				if (job->rnr_retries != U8_MAX && rnr++ >= job->rnr_retries) {
-					ret = -EAGAIN;
-					break;
-				}
-				deadline = jiffies + job->timeout * (job->retries + 1);
-			} else if (ret != TBV_DMABUF_BUSY &&
-				   (ret != -ETIMEDOUT || failures++ >= job->retries)) {
-				break;
-			}
-			if (time_after_eq(jiffies, deadline)) {
-				ret = -ETIMEDOUT;
-				break;
-			}
-			start = tbv_dmabuf_clock();
+	}
+	return TBV_DMABUF_TX_EV_BUILD_OK;
+}
+
+static enum tbv_dmabuf_tx_event tbv_dmabuf_tx_arm(struct tbv_dmabuf_tx_ctx *c,
+						  int *status_out)
+{
+	struct tbv_dmabuf_job *job = c->job;
+	u64 perf_start;
+	int ret;
+
+	for (;;) {
+		if (c->credit) {
+			/* DONE is registered first; frames may precede COMMIT. */
+			c->m.op = TBV_DMABUF_COMMIT | TBV_DMABUF_REPLY;
+			c->m.credit = c->credit;
 			perf_start = tbv_perf_clock();
-			if (ret == TBV_DMABUF_RNR && credits && !offset) {
-				/* The receiver grants a credit once it posts the WQE
-				 * this SEND needs: wait for that instead of polling. */
-				wait_event_timeout(dmabuf_engine.credit_wait,
-					tbv_dmabuf_credit_held(m.dst_host), msecs_to_jiffies(2));
-				tbv_dmabuf_record(TBV_DMABUF_RNR_WAIT, start);
-				tbv_perf_wire(&m, true, "rnr_credit_wait", perf_start, ret, rnr);
-				credit = tbv_dmabuf_credit_settle(job->state, m.dst_host, &m);
-				if (credit)
-					rnr--;
+			ret = tbv_control_notify(tbv_control_of(c->pending), &c->m);
+			tbv_perf_wire(&c->m, true, "credit_commit", perf_start,
+				      ret, c->credit);
+			c->m.op = TBV_DMABUF_PREPARE;
+			c->m.credit = 0;
+			*status_out = ret;
+			return ret ? TBV_DMABUF_TX_EV_COMMIT_ERR :
+				     TBV_DMABUF_TX_EV_COMMIT_OK;
+		}
+		if (READ_ONCE(job->batch.canceled) ||
+		    !job->buffer.alive(job->buffer.context)) {
+			*status_out = -ECANCELED;
+			return TBV_DMABUF_TX_EV_CANCELED;
+		}
+		ret = tbv_dmabuf_exchange(c->peer, c->pending, &c->m,
+			clamp_t(u32, jiffies_to_msecs(job->timeout), 10, 1000));
+		if (ret == TBV_DMABUF_READY) {
+			if (tbv_control_reply_credit(c->pending))
+				tbv_dmabuf_credit_adopted(c->m.dst_host,
+					tbv_control_reply_credit(c->pending));
+			*status_out = 0;
+			return TBV_DMABUF_TX_EV_PREPARE_READY;
+		}
+		/* The receiver holds a credit for us: use or fill it. */
+		if (ret == TBV_DMABUF_BUSY && c->credits) {
+			c->credit = tbv_dmabuf_credit_settle(job->state,
+				c->m.dst_host, c->offset ? NULL : &c->m);
+			if (c->credit)
 				continue;
-			}
-			usleep_range(1000, 2000);
-			tbv_dmabuf_record(ret == TBV_DMABUF_RNR ? TBV_DMABUF_RNR_WAIT :
-				TBV_DMABUF_PREPARE_WAIT, start);
-			tbv_perf_wire(&m, true, "prepare_retry_sleep", perf_start, ret, rnr);
 		}
-		if (ret == TBV_DMABUF_DONE) {
-			tbv_control_close(pending);
-			pending = NULL;
-			mutex_lock(&dmabuf_engine.tx_lock);
-			dmabuf_engine.active_context = NULL;
-			dmabuf_engine.active_batch = NULL;
-			tbv_dmabuf_batch_drop(batch, false);
-			mutex_unlock(&dmabuf_engine.tx_lock);
-			tbv_perf_wire(&m, true, "batch", batch_start, 0, 0);
-			offset += m.bytes;
+		*status_out = ret;
+		if (ret == TBV_DMABUF_DONE)
+			return TBV_DMABUF_TX_EV_PREPARE_DONE;
+		if (ret == TBV_DMABUF_RNR)
+			return TBV_DMABUF_TX_EV_PREPARE_RNR;
+		if (ret == TBV_DMABUF_BUSY)
+			return TBV_DMABUF_TX_EV_PREPARE_BUSY;
+		return TBV_DMABUF_TX_EV_PREPARE_ERR;
+	}
+}
+
+static void tbv_dmabuf_tx_wait_rnr(struct tbv_dmabuf_tx_ctx *c)
+{
+	struct tbv_dmabuf_job *job = c->job;
+	u64 perf_start = tbv_perf_clock();
+
+	c->deadline = jiffies + job->timeout * (job->retries + 1);
+	if (c->credits && !c->offset) {
+		/* The receiver grants a credit once it posts the WQE
+		 * this SEND needs: wait for that instead of polling. */
+		wait_event_timeout(dmabuf_engine.credit_wait,
+			tbv_dmabuf_credit_held(c->m.dst_host), msecs_to_jiffies(2));
+		tbv_perf_wire(&c->m, true, "rnr_credit_wait", perf_start,
+			      TBV_DMABUF_RNR, c->fsm.rnr);
+		c->credit = tbv_dmabuf_credit_settle(job->state, c->m.dst_host,
+						     &c->m);
+		if (c->credit)
+			c->fsm.rnr--;
+		return;
+	}
+	usleep_range(1000, 2000);
+	tbv_perf_wire(&c->m, true, "prepare_retry_sleep", perf_start,
+		      TBV_DMABUF_RNR, c->fsm.rnr);
+}
+
+static enum tbv_dmabuf_tx_event tbv_dmabuf_tx_post(struct tbv_dmabuf_tx_ctx *c,
+						   int *status_out)
+{
+	u64 perf_start = tbv_perf_clock();
+	int ret;
+
+	dma_wmb();
+	/* The receiver is armed for these frames (READY or a credit's
+	 * COMMIT). Post them even for a canceled WR: ABORT would leave
+	 * its descriptors armed, and it stops its rails to reclaim them.
+	 * QP destroy waits for this worker, so the buffer stays valid;
+	 * the wait below bounds a canceled batch to the drain time. */
+	mutex_lock(&dmabuf_engine.tx_lock);
+	ret = tbv_dmabuf_batch_post(&c->job->batch, true);
+	mutex_unlock(&dmabuf_engine.tx_lock);
+	tbv_perf_wire(&c->m, true, "batch_post", perf_start, ret, 0);
+	*status_out = ret;
+	return ret ? TBV_DMABUF_TX_EV_POST_ERR : TBV_DMABUF_TX_EV_POST_OK;
+}
+
+static enum tbv_dmabuf_tx_event
+tbv_dmabuf_tx_wait_dma(struct tbv_dmabuf_tx_ctx *c, int *status_out)
+{
+	struct tbv_dmabuf_job *job = c->job;
+	struct tbv_dmabuf_batch *batch = &job->batch;
+	u64 perf_start = tbv_perf_clock();
+	int ret;
+
+	ret = READ_ONCE(batch->canceled) ? -ECANCELED :
+		tbv_dmabuf_batch_wait(batch, &job->buffer, c->deadline);
+	if (ret == -ECANCELED) {
+		/* The WR is gone but its frames are posted to an armed
+		 * receiver: finish the batch, as far as DONE, instead of
+		 * aborting it and its rails. */
+		unsigned long drain = jiffies +
+			msecs_to_jiffies(TBV_DMABUF_CANCEL_DRAIN_MS);
+
+		c->fsm.canceled = true;
+		if (time_before(drain, c->deadline))
+			c->deadline = drain;
+		ret = tbv_dmabuf_batch_drain(batch, c->deadline) ? 0 :
+			atomic_read(&batch->error) ?: -ETIMEDOUT;
+		tbv_perf_wire(&c->m, true, "tx_dma_wait", perf_start, ret, 0);
+		*status_out = ret;
+		if (!ret)
+			c->m.op = TBV_DMABUF_STATUS;
+		return ret ? TBV_DMABUF_TX_EV_DMA_ERR :
+			     TBV_DMABUF_TX_EV_DMA_DRAINED;
+	}
+	tbv_perf_wire(&c->m, true, "tx_dma_wait", perf_start, ret, 0);
+	*status_out = ret;
+	if (!ret)
+		c->m.op = TBV_DMABUF_STATUS;
+	return ret ? TBV_DMABUF_TX_EV_DMA_ERR : TBV_DMABUF_TX_EV_DMA_OK;
+}
+
+static enum tbv_dmabuf_tx_event
+tbv_dmabuf_tx_wait_done(struct tbv_dmabuf_tx_ctx *c, int *status_out)
+{
+	struct tbv_dmabuf_job *job = c->job;
+	int ret;
+
+	/* Every frame is sent: a WR canceled now only waits, briefly, for the
+	 * receiver to place them. */
+	if (!c->fsm.canceled && (READ_ONCE(job->batch.canceled) ||
+				 !job->buffer.alive(job->buffer.context))) {
+		unsigned long drain = jiffies +
+			msecs_to_jiffies(TBV_DMABUF_CANCEL_DRAIN_MS);
+
+		c->fsm.canceled = true;
+		if (time_before(drain, c->deadline))
+			c->deadline = drain;
+	}
+	if (c->pending) {
+		/* DONE is registered before PREPARE, so a notification arriving
+		 * before local TX completion is retained. Only probe cached
+		 * status after a missed 10 ms notification. */
+		ret = tbv_control_wait_done(c->pending, 10);
+		if (ret == TBV_DMABUF_BUSY) {
+			tbv_perf_wire_mark(&c->m, true, "status_fallback", ret, 0);
+			ret = tbv_dmabuf_exchange(c->peer, c->pending, &c->m,
+				clamp_t(u32, jiffies_to_msecs(job->timeout), 10, 1000));
+		}
+	} else {
+		ret = tbv_dmabuf_exchange(c->peer, NULL, &c->m,
+			clamp_t(u32, jiffies_to_msecs(job->timeout), 10, 1000));
+	}
+	*status_out = ret;
+	if (ret == TBV_DMABUF_DONE)
+		return TBV_DMABUF_TX_EV_DONE_OK;
+	if (ret == TBV_DMABUF_BUSY || ret == -ETIMEDOUT)
+		return TBV_DMABUF_TX_EV_DONE_BUSY;
+	return TBV_DMABUF_TX_EV_DONE_ERR;
+}
+
+static int tbv_dmabuf_tx_batch(struct tbv_dmabuf_tx_ctx *c)
+{
+	struct tbv_dmabuf_job *job = c->job;
+	enum tbv_dmabuf_tx_action act;
+	enum tbv_dmabuf_tx_event ev;
+	int status = 0;
+
+	c->batch_start = tbv_perf_clock();
+	tbv_dmabuf_tx_fsm_init(&c->fsm, job->retries, job->rnr_retries,
+			       job->posted, job->direct_ret);
+	if (job->posted) {
+		job->posted = false;
+		c->deadline = job->deadline;
+	} else {
+		c->deadline = jiffies + job->timeout * (job->retries + 1);
+	}
+	act = tbv_dmabuf_tx_fsm_initial_action(&c->fsm);
+	while (act != TBV_DMABUF_TX_ACT_FINISH) {
+		switch (act) {
+		case TBV_DMABUF_TX_ACT_BUILD:
+			ev = tbv_dmabuf_tx_build(c);
+			status = c->fsm.err;
+			break;
+		case TBV_DMABUF_TX_ACT_ARM:
+			ev = tbv_dmabuf_tx_arm(c, &status);
+			break;
+		case TBV_DMABUF_TX_ACT_WAIT_RNR:
+			tbv_dmabuf_tx_wait_rnr(c);
+			act = TBV_DMABUF_TX_ACT_ARM;
 			continue;
-		}
-		if (ret)
-			goto abort;
-		dma_wmb();
-		start = tbv_dmabuf_clock();
-		perf_start = tbv_perf_clock();
-		mutex_lock(&dmabuf_engine.tx_lock);
-		ret = job->buffer.alive(job->buffer.context) ?
-			tbv_dmabuf_batch_post(batch, true) : -ECANCELED;
-		mutex_unlock(&dmabuf_engine.tx_lock);
-		tbv_dmabuf_record(TBV_DMABUF_TX_POST, start);
-		tbv_perf_wire(&m, true, "batch_post", perf_start, ret, 0);
-posted:
-		if (!ret) {
-			start = tbv_dmabuf_clock();
-			perf_start = tbv_perf_clock();
-			ret = tbv_dmabuf_batch_wait(batch, &job->buffer, deadline);
-			tbv_dmabuf_record(TBV_DMABUF_TX_WAIT, start);
-			tbv_perf_wire(&m, true, "tx_dma_wait", perf_start, ret, 0);
-		}
-		if (ret)
-			goto abort;
-		m.op = TBV_DMABUF_STATUS;
-		start = tbv_dmabuf_clock();
-		for (;;) {
-			if (!job->buffer.alive(job->buffer.context)) {
-				ret = -ECANCELED;
-				break;
-			}
-			if (pending) {
-				/* DONE is registered before PREPARE, so a notification
-				 * arriving before local TX completion is retained. Only
-				 * probe cached status after a missed 10 ms notification. */
-				ret = tbv_control_wait_done(pending, 10);
-				if (ret == TBV_DMABUF_BUSY) {
-					tbv_perf_wire_mark(&m, true, "status_fallback", ret, 0);
-					ret = tbv_dmabuf_exchange(peer, pending, &m,
-						clamp_t(u32, jiffies_to_msecs(job->timeout), 10, 1000));
-				}
-			} else {
-				ret = tbv_dmabuf_exchange(peer, NULL, &m,
-					clamp_t(u32, jiffies_to_msecs(job->timeout), 10, 1000));
-			}
-			if (ret == TBV_DMABUF_DONE) {
-				ret = 0;
-				break;
-			}
-			if (ret != TBV_DMABUF_BUSY && ret != -ETIMEDOUT)
-				break;
-			if (time_after_eq(jiffies, deadline)) {
-				ret = -ETIMEDOUT;
-				break;
-			}
-			if (!pending) {
-				u64 sleep_start = tbv_dmabuf_clock();
+		case TBV_DMABUF_TX_ACT_SLEEP_ARM:
+			usleep_range(1000, 2000);
+			tbv_perf_wire(&c->m, true, "prepare_retry_sleep",
+				      tbv_perf_clock(), status, c->fsm.rnr);
+			act = TBV_DMABUF_TX_ACT_ARM;
+			continue;
+		case TBV_DMABUF_TX_ACT_POST:
+			ev = tbv_dmabuf_tx_post(c, &status);
+			break;
+		case TBV_DMABUF_TX_ACT_WAIT_DMA:
+			ev = tbv_dmabuf_tx_wait_dma(c, &status);
+			break;
+		case TBV_DMABUF_TX_ACT_WAIT_DONE:
+			ev = tbv_dmabuf_tx_wait_done(c, &status);
+			break;
+		case TBV_DMABUF_TX_ACT_SLEEP_DONE:
+			if (!c->pending) {
 				u64 perf_sleep = tbv_perf_clock();
 
 				usleep_range(100, 200);
-				tbv_dmabuf_record(TBV_DMABUF_STATUS_WAIT, sleep_start);
-				tbv_perf_wire(&m, true, "status_retry_sleep", perf_sleep, ret, 0);
+				tbv_perf_wire(&c->m, true, "status_retry_sleep",
+					      perf_sleep, status, 0);
 			}
+			act = TBV_DMABUF_TX_ACT_WAIT_DONE;
+			continue;
+		case TBV_DMABUF_TX_ACT_ABORT:
+			if (tbv_dmabuf_tx_needs_abort(&c->fsm)) {
+				c->m.op = TBV_DMABUF_ABORT;
+				tbv_dmabuf_exchange(c->peer, c->pending, &c->m, 1000);
+			}
+			ev = TBV_DMABUF_TX_EV_ABORT_DONE;
+			status = c->fsm.err;
+			break;
+		case TBV_DMABUF_TX_ACT_FINISH:
+			continue;
 		}
-		if (pending)
-			tbv_dmabuf_record(TBV_DMABUF_DONE_WAIT, start);
-abort:
-		if (ret && (remote_armed || ret == -ETIMEDOUT || ret == -EPROTO)) {
-			m.op = TBV_DMABUF_ABORT;
-			tbv_dmabuf_exchange(peer, pending, &m, 1000);
+		act = tbv_dmabuf_tx_fsm_step(&c->fsm, ev, status,
+					     time_after_eq(jiffies, c->deadline));
+	}
+
+	tbv_control_close(c->pending);
+	c->pending = NULL;
+	mutex_lock(&dmabuf_engine.tx_lock);
+	dmabuf_engine.active_context = NULL;
+	dmabuf_engine.active_batch = NULL;
+	tbv_dmabuf_batch_drop(&job->batch, !!c->fsm.err);
+	mutex_unlock(&dmabuf_engine.tx_lock);
+	tbv_perf_wire(&c->m, true, "batch", c->batch_start, c->fsm.err, 0);
+	if (c->fsm.canceled)
+		atomic64_inc(c->fsm.err ? &dmabuf_cancel_stopped :
+					  &dmabuf_cancel_drained);
+	return tbv_dmabuf_tx_fsm_result(&c->fsm);
+}
+
+static int tbv_dmabuf_tx(struct tbv_dmabuf_job *job)
+{
+	struct tbv_dmabuf_tx_ctx c = {
+		.job = job,
+		.peer = job->route->peer,
+	};
+	int ret;
+
+	c.fast = tbv_control_required(c.peer);
+	c.credits = c.fast && tbv_dmabuf_credits_enabled() &&
+		    tbv_control_xdomain_required(c.peer);
+
+	if (job->posted) {
+		c.m = job->wire;
+		c.pending = job->pending;
+	} else {
+		c.m.token = atomic64_inc_return(&dmabuf_engine.token);
+		if (!c.m.token)
+			return -EOVERFLOW;
+		c.m.hdr = job->hdr;
+		if (job->perf_queued_ns) {
+			job->perf = tbv_perf_wire_id(&c.m, true);
+			job->perf.wr_id = job->buffer.wr_id;
+			job->perf.bytes = job->hdr.length;
 		}
-drop:
-		tbv_control_close(pending);
-		pending = NULL;
-		mutex_lock(&dmabuf_engine.tx_lock);
-		dmabuf_engine.active_context = NULL;
-		dmabuf_engine.active_batch = NULL;
-		tbv_dmabuf_batch_drop(batch, !!ret);
-		mutex_unlock(&dmabuf_engine.tx_lock);
-		tbv_perf_wire(&m, true, "batch", batch_start, ret, 0);
+		c.m.hdr.flags |= TBV_NATIVE_DATA_F_RAW_STREAM;
+		memcpy(c.m.src_host, job->state->native_host_id, 16);
+		memcpy(c.m.dst_host, c.peer->remote_host_id, 16);
+		memcpy(c.m.src_domain, c.peer->xd->local_uuid, 16);
+	}
+
+	do {
+		ret = tbv_dmabuf_tx_batch(&c);
 		if (ret)
 			return ret;
-		offset += m.bytes;
-	} while (offset < job->hdr.length);
+		c.offset += c.m.bytes;
+	} while (c.offset < job->hdr.length);
 	return 0;
 }
 
@@ -2872,7 +2963,7 @@ static void tbv_dmabuf_tx_direct(struct tbv_dmabuf_job *job)
 	u32 credit;
 	int ret;
 
-	if (!tbv_dmabuf_credits_enabled() || !READ_ONCE(peer->remote_dmabuf_credit) ||
+	if (!tbv_dmabuf_credits_enabled() ||
 	    !tbv_control_xdomain_required(peer) ||
 	    (job->hdr.opcode != TBV_NATIVE_DATA_OP_SEND &&
 	     job->hdr.opcode != TBV_NATIVE_DATA_OP_SEND_IMM) ||
@@ -2927,9 +3018,9 @@ static void tbv_dmabuf_tx_direct(struct tbv_dmabuf_job *job)
 	m->credit = 0;
 	if (!ret) {
 		dma_wmb();
+		/* COMMIT armed the receiver: post as in tbv_dmabuf_tx(). */
 		mutex_lock(&dmabuf_engine.tx_lock);
-		ret = job->buffer.alive(job->buffer.context) ?
-			tbv_dmabuf_batch_post(batch, true) : -ECANCELED;
+		ret = tbv_dmabuf_batch_post(batch, true);
 		mutex_unlock(&dmabuf_engine.tx_lock);
 	}
 	job->direct_ret = ret;
@@ -2948,12 +3039,9 @@ drop:
 static void tbv_dmabuf_tx_work(struct work_struct *work)
 {
 	struct tbv_dmabuf_job *job = container_of(work, struct tbv_dmabuf_job, work);
-	u64 start = tbv_dmabuf_clock();
-	u64 finish;
 	u64 perf_start = tbv_perf_clock(), perf_end, perf_finish;
 	int ret;
 
-	tbv_dmabuf_record(TBV_DMABUF_QUEUE, job->queued_ns);
 	ret = job->posted || job->buffer.alive(job->buffer.context) ?
 		tbv_dmabuf_tx(job) : -ECANCELED;
 	/* The rings are free for the next submission to post directly. */
@@ -2961,13 +3049,10 @@ static void tbv_dmabuf_tx_work(struct work_struct *work)
 	perf_end = tbv_perf_clock();
 	tbv_perf_interval(&job->perf, "tx_queue", job->perf_queued_ns, perf_start, 0, 0);
 	tbv_perf_interval(&job->perf, "tx_job", perf_start, perf_end, ret, 0);
-	tbv_dmabuf_record(TBV_DMABUF_JOB, start);
-	finish = tbv_dmabuf_clock();
 	perf_finish = tbv_perf_clock();
 	job->buffer.finish(job->buffer.context, ret);
 	tbv_perf_span(&job->perf, "tx_finish", perf_finish, ret, 0);
 	tbv_perf_span(&job->perf, "tx_wr", job->perf_queued_ns, ret, 0);
-	tbv_dmabuf_record(TBV_DMABUF_TX_FINISH, finish);
 	tbv_rail_put(job->route);
 	kfree(job);
 }
@@ -2992,7 +3077,6 @@ int tbv_dmabuf_submit(struct tbv_state *state, struct tbv_rail *rail,
 	job->retries = retries;
 	job->rnr_retries = rnr_retries;
 	job->timeout = timeout ?: msecs_to_jiffies(5000);
-	job->queued_ns = tbv_dmabuf_clock();
 	job->perf_queued_ns = tbv_perf_clock();
 	if (job->perf_queued_ns) {
 		job->perf.src_qp = hdr->src_qp;
@@ -3006,7 +3090,7 @@ int tbv_dmabuf_submit(struct tbv_state *state, struct tbv_rail *rail,
 	refcount_inc(&rail->refcnt);
 	/* Queueing under the lock keeps a later WR behind one posted here. */
 	mutex_lock(&dmabuf_engine.submit_lock);
-	if (atomic_inc_return(&dmabuf_engine.tx_jobs) == 1 && dmabuf_direct_post)
+	if (atomic_inc_return(&dmabuf_engine.tx_jobs) == 1)
 		tbv_dmabuf_tx_direct(job);
 	queue_work(dmabuf_engine.tx_wq, &job->work);
 	mutex_unlock(&dmabuf_engine.submit_lock);
@@ -3037,18 +3121,87 @@ void tbv_dmabuf_disconnect(struct tbv_rail *rail)
 	tbv_dmabuf_cache_purge(rail);
 }
 
+#ifdef TBV_BULK_NHI_ABI
+static bool tbv_bulk_qualified(void)
+{
+	switch (LINUX_VERSION_CODE) {
+	case KERNEL_VERSION(7, 2, 6):
+	case KERNEL_VERSION(7, 2, 11):
+	case KERNEL_VERSION(7, 3, 3):
+		return true;
+	}
+	return false;
+}
+#endif
+
+static int tbv_dmabuf_resolve_doorbell(void)
+{
+	const char *mode = dmabuf_batch_doorbell_mode;
+	bool want_on = false;
+
+	if (!mode || !strcmp(mode, "auto")) {
+		want_on = false;
+	} else if (!strcmp(mode, "1") || !strcmp(mode, "on") ||
+		   !strcmp(mode, "y") || !strcmp(mode, "Y") ||
+		   !strcmp(mode, "true")) {
+		want_on = true;
+	} else if (!strcmp(mode, "0") || !strcmp(mode, "off") ||
+		   !strcmp(mode, "n") || !strcmp(mode, "N") ||
+		   !strcmp(mode, "false")) {
+		dmabuf_batch_doorbell = false;
+		return 0;
+	} else {
+		pr_err("invalid dmabuf_batch_doorbell='%s' (expected auto, 1/on, or 0/off)\n",
+		       mode);
+		return -EINVAL;
+	}
+#ifdef TBV_BULK_NHI_ABI
+	(void)want_on;
+	dmabuf_batch_doorbell = true;
+	if (!tbv_bulk_qualified())
+		pr_warn_once("dmabuf_batch_doorbell on unqualified kernel %s (qualified: 7.2.6, 7.2.11, 7.3.3)\n",
+			     init_utsname()->release);
+	return 0;
+#else
+	dmabuf_batch_doorbell = false;
+	if (want_on) {
+		pr_err("dmabuf_batch_doorbell=1 needs the AMD NHI tb_ring layout on x86_64, which this kernel build does not have\n");
+		return -EOPNOTSUPP;
+	}
+	pr_info("dmabuf_batch_doorbell=auto: disabled (kernel tb_ring layout does not match)\n");
+	return 0;
+#endif
+}
+
 int tbv_dmabuf_start(struct tbv_state *state)
 {
+	int ret;
+
 	if (!dmabuf_verbs)
 		return 0;
-	if (!dmabuf_post_burst || dmabuf_post_burst > TBV_DMABUF_BATCH_FRAMES)
+	ret = tbv_dmabuf_resolve_doorbell();
+	if (ret)
+		return ret;
+	if (!dmabuf_post_burst)
+		dmabuf_post_burst = dmabuf_batch_doorbell ? 128 : 16;
+	if (dmabuf_post_burst > TBV_DMABUF_BATCH_FRAMES)
 		return -EINVAL;
-#ifndef TBV_BULK_NHI_ABI
-	if (dmabuf_batch_doorbell)
+	if (dmabuf_poll_us && (dmabuf_poll_us < 10 || dmabuf_poll_us > 10000)) {
+		pr_err("dmabuf_poll_us=%u out of range (10..10000)\n", dmabuf_poll_us);
+		return -EINVAL;
+	}
+	if (dmabuf_poll_control && !dmabuf_poll_us) {
+		pr_err("dmabuf_poll_control=1 requires dmabuf_poll_us>0\n");
+		return -EINVAL;
+	}
+	if (tbv_control_ring_requested()) {
+		pr_err("dmabuf_control_ring=1 was removed; use XDomain pushed DONE (dmabuf_control_ring=0)\n");
 		return -EOPNOTSUPP;
-#endif
-	if (dmabuf_poll_us && (dmabuf_poll_us < 10 || dmabuf_poll_us > 10000))
+	}
+	if (dmabuf_credits && !tbv_control_push_enabled()) {
+		pr_err("dmabuf_credits=1 requires dmabuf_push_done=1\n");
 		return -EINVAL;
+	}
 	/* Descriptor draining depends on Thunderbolt's ordinary ring workers;
 	 * neither this queue nor the verbs error queue is a reclaim worker. */
 	dmabuf_engine.tx_wq = alloc_ordered_workqueue("tbv_dmabuf_tx", 0);

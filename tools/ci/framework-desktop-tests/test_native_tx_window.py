@@ -18,25 +18,24 @@ class NativeTxWindowTests(unittest.TestCase):
 #include <stdint.h>
 typedef unsigned int uint;
 typedef uint32_t u32;
-#define TBV_BACKEND_NATIVE 1
 #define READ_ONCE(x) (x)
 #define clamp_t(type,x,lo,hi) ((x)<(lo)?(lo):((x)>(hi)?(hi):(x)))
-struct peer { int backend; };
+struct peer { int unused; };
 struct rail { struct peer *peer; };
 struct tbv_path { struct rail *rail; struct { u32 tx_ring_size; } cfg; };
 ''' + constants + '\n' + initializer + '\n' + functions(source, ['tbv_path_tx_inflight_limit']) + r'''
 int main(void) {
- struct peer peer = { TBV_BACKEND_NATIVE };
+ struct peer peer = {0};
  struct rail rail = { &peer };
  struct tbv_path path = { &rail, { 1024 } };
  assert(tbv_path_tx_inflight_limit(&path) == 128);
- peer.backend = 2;
- assert(tbv_path_tx_inflight_limit(&path) == 32);
  rail.peer = NULL;
  assert(tbv_path_tx_inflight_limit(&path) == 32);
  path.rail = NULL;
  assert(tbv_path_tx_inflight_limit(&path) == 32);
- path.rail = &rail; rail.peer = &peer; peer.backend = TBV_BACKEND_NATIVE;
+ path.rail = &rail; rail.peer = &peer;
+ native_tx_max_inflight = 1;
+ assert(tbv_path_tx_inflight_limit(&path) == 1);
  native_tx_max_inflight = 32;
  assert(tbv_path_tx_inflight_limit(&path) == 32);
  native_tx_max_inflight = 64;

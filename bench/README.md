@@ -99,7 +99,7 @@ nix run .#tbv-perftest -- --hosts strix-1,strix-2 \
 `docs/img/bw_vs_size.svg` and `docs/img/lat_vs_size.svg` come from two
 scripts outside the Nix suite. `sweep_perftest.py` runs perftest between the
 host it runs on (client) and a server host over SSH, one case at a time:
-`ib_{write,read,send}_bw` and bidirectional `ib_write_bw` from 64 B to 4 MiB,
+`ib_{write,read,send}_bw` and bidirectional `ib_write_bw` from 64 B to 16 MiB,
 `ib_{write,read,send}_lat` from 64 B to 1 MiB, one QP each. While a case runs
 it samples `/proc/stat` on both hosts and records the busy CPU cores, since
 `thunderbolt_ibverbs` does most of its work in kernel workers that perftest's
@@ -120,14 +120,24 @@ python3 bench/plot_perftest.py sweep.csv --out docs/img   # needs matplotlib
 `--gid` selects the RoCE v2 GID for `usb4_rdma` (1 with an IPv4 address on
 `roce_netdev`) and 0 for InfiniBand. Both hosts need perftest; the server is
 reached by `ssh <server>` without a password. A case that fails leaves its
-cells empty. The `--max-size` caps skip what currently fails in native mode:
-`ib_read_bw` above 512 KiB fails on this driver without striping as well, and
-`ib_send_bw` above 512 KiB fails with `native_write_striping` (which enables
-fragment striping for SENDs); the `_lat` tests passed at 1 MiB on 25 October.
-DMA-BUF verbs mode (`dmabuf_verbs=1`) has no RDMA READ, and its SENDs pass at
-all sizes. The current charts combine a native and a DMA-BUF sweep with the
-InfiniBand data; their CSVs and the reload script are in
-[2026-10-25-donnerkeule-merge](results/2026-10-25-donnerkeule-merge/sweep/).
+cells empty. The `--max-size` caps skip what currently fails in native mode.
+
+Native `ib_read_bw` now passes at all sizes up to 4 MiB (with `max_rd_atomic`
+paced to 16 and responder frames built on `path->build_work`); `ib_send_bw`
+above 512 KiB still requires `--max-size ib_send_bw=524288` with
+`native_write_striping`. DMA-BUF verbs mode (`dmabuf_verbs=1`, the default)
+has no RDMA READ, and its SENDs pass at all sizes. The current charts combine
+the native and DMA-BUF sweeps on `0.4.0.dk14` with the USB4 H2H setting applied
+([tools/usb4-h2h](../tools/usb4-h2h/README.md)) and the patched `thunderbolt`
+driver ([tools/thunderbolt-ringfix](../tools/thunderbolt-ringfix/README.md))
+with the InfiniBand FDR baseline; the CSVs are in
+[2026-11-22-usb4-h2h](results/2026-11-22-usb4-h2h/sweep/) (`charts.csv` =
+`rf3-h2h-*.csv` + `ib-fdr.csv`).
+Native `ib_read_bw` at 16 MiB and native `ib_write_bw` at 16 KiB fail now and
+then.
+
+`--sizes 8388608,16777216` runs only the listed sizes, for example to add
+sizes to an existing CSV.
 
 Latency runs a fixed number of iterations (a probe sizes it to about
 `--seconds`, at most 50 000) and reports the typical, that is median,
@@ -138,50 +148,8 @@ shorter than the CPU sample window show too little CPU load.
 for the client, dashed for the server (for READ the client is the reader).
 The output is deterministic for the same CSV.
 
-## Apple Thunderbolt RDMA
+## Historical results
 
-Apple `rdma_en*` devices need the Thunderbolt interface, not `bridge0`, to own
-the per-port test IP. Use MLX's configurator or equivalent `ifconfig` setup
-before running perftest; this creates the IPv4-mapped GID at index 1 that
-JACCL and Apple's provider expect.
-
-```sh
-# Run from the first Mac. Use LAN/Wi-Fi/Ethernet SSH names here, not the
-# Thunderbolt data addresses.
-mlx.distributed_config \
-  --hosts localhost,<peer-lan-host-or-ip> \
-  --over thunderbolt \
-  --backend jaccl \
-  --auto-setup \
-  --output-hostfile /tmp/mlx_hosts_auto.json
-```
-
-When SSH and RDMA use different addresses, tell `tbv-perftest` both. The
-runner still SSHs `--server` / `--client`, but passes `--*-data-addr` to the
-perftest client so address exchange selects the Thunderbolt GID.
-
-```sh
-# Example: goblin rdma_en2 at 192.168.0.1, mbp rdma_en3 at 192.168.0.2.
-nix run .#tbv-perftest -- \
-  --server goblin \
-  --client 192.168.23.240 \
-  --server-dev rdma_en2 \
-  --client-dev rdma_en3 \
-  --server-data-addr 192.168.0.1 \
-  --client-data-addr 192.168.0.2 \
-  --only 'bw.uc.ib_send_bw.size65536.qps1' \
-  --only 'lat.uc.ib_send_lat.size4096' \
-  --directions both \
-  --no-rail-check \
-  --tag apple-uc-smoke \
-  --csv "$out/apple-uc-smoke.csv" \
-  --jsonl "$out/apple-uc-smoke.jsonl"
-```
-
-For `rdma_en*` UC cases the runner defaults to `--gid-index 1`, `--mtu 1024`,
-and caps UC SEND queue depths at 32. These defaults match the working JACCL
-shape. UC SEND is the reliable Apple smoke path; UC WRITE cases are still useful
-for investigation but can hang or report misleading bandwidth depending on the
-peer implementation.
-
-Historical checked-in result sets live under `bench/results/`.
+Markdown qualification reports live under `bench/results/`; the raw logs,
+scripts, and hardware-profile `perftest` archives live in
+[neuhaus/donnerkeule-results](https://github.com/neuhaus/donnerkeule-results).
