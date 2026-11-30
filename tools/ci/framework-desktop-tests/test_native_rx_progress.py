@@ -36,11 +36,11 @@ class NativeRxProgressTests(unittest.TestCase):
         queue = functions(source, ['tbv_path_rx_progress_queue'])
         self.assertIn('path->rx_progress_use ? tbv_path_rx_start_poll : NULL', allocation)
         self.assertIn('!tbv_dmabuf_verbs_enabled()', allocation)
-        self.assertIn('TBV_BACKEND_NATIVE', allocation)
+        self.assertIn('path->ring_ops == &tbv_hw_ring_ops', allocation)
         self.assertIn('path->rx_supp_poll_enabled = false', allocation)
         self.assertLess(destroy.index('tbv_path_rx_progress_disable(path)'),
-                        destroy.index('tb_ring_stop(path->rx_ring)'))
-        self.assertLess(destroy.index('tb_ring_stop(path->rx_ring)'),
+                        destroy.index('path->ring_ops->stop(path->rx_ring)'))
+        self.assertLess(destroy.index('path->ring_ops->stop(path->rx_ring)'),
                         destroy.index('tbv_path_free_frames(path, false)'))
         self.assertNotIn('descriptors', worker)
         self.assertNotIn('ring->work', worker)

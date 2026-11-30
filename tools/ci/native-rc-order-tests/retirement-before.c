@@ -5,7 +5,7 @@ static void old_run_build_job(struct tbv_send_build_job *job)
 	u32 unsent = job->nfrags;
 
 	if (!tbv_send_build_needless(ctx))
-		unsent = tbv_native_send_build_block(ctx, job->path,
+		unsent = old_send_build_block(ctx, job->path,
 						     job->first_frag,
 						     job->nfrags);
 	/*

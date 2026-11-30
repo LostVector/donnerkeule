@@ -27,20 +27,11 @@ static u32 tbv_native_control_caps(const struct tbv_state *state,
 {
 	u32 caps = 0;
 
-	if (state->cfg.uc_supported)
-		caps |= TBV_NATIVE_WIRE_CAP_UC;
-	if (state->cfg.rc_supported)
-		caps |= TBV_NATIVE_WIRE_CAP_RC;
+	caps |= TBV_NATIVE_WIRE_CAP_UC | TBV_NATIVE_WIRE_CAP_RC;
 	if (peer->nr_rails > 1)
 		caps |= TBV_NATIVE_WIRE_CAP_MULTI_RAIL;
 	if (tbv_dmabuf_verbs_enabled())
 		caps |= TBV_NATIVE_WIRE_CAP_DMABUF_VERBS;
-	if (tbv_control_enabled())
-		caps |= TBV_NATIVE_WIRE_CAP_CONTROL_RING;
-	if (tbv_control_push_enabled())
-		caps |= TBV_NATIVE_WIRE_CAP_PUSH_DONE;
-	if (tbv_dmabuf_credits_enabled())
-		caps |= TBV_NATIVE_WIRE_CAP_DMABUF_CREDIT;
 	return caps;
 }
 
@@ -78,7 +69,6 @@ static void tbv_native_control_fill_hello(const struct tbv_state *state,
 		memcpy(hello->src_domain, peer->xd->local_uuid,
 		       sizeof(hello->src_domain));
 	memcpy(hello->host_id, state->native_host_id, sizeof(hello->host_id));
-	hello->has_ids = 1;
 }
 
 /*
@@ -93,13 +83,9 @@ tbv_native_control_find_source(struct tbv_state *state,
 	struct tb_xdomain *found = NULL;
 	struct tbv_peer *peer;
 
-	if (!remote->has_ids)
-		return NULL;
-
 	mutex_lock(&state->lock);
 	list_for_each_entry(peer, &state->peers, node) {
-		if (peer->backend != TBV_BACKEND_NATIVE ||
-		    !peer->xd->remote_uuid)
+		if (!peer->xd->remote_uuid)
 			continue;
 		if (memcmp(peer->xd->remote_uuid, remote->src_domain,
 			   sizeof(remote->src_domain)))
@@ -136,8 +122,6 @@ static int tbv_native_control_kick_matching_rail(
 	list_for_each_entry(peer, &state->peers, node) {
 		struct tbv_rail *rail;
 
-		if (peer->backend != TBV_BACKEND_NATIVE)
-			continue;
 		if (!tbv_native_control_peer_matches_source(peer, source_xd))
 			continue;
 
@@ -219,8 +203,6 @@ static int tbv_native_control_snapshot(struct tbv_state *state,
 	list_for_each_entry(peer, &state->peers, node) {
 		struct tbv_rail *rail;
 
-		if (peer->backend != TBV_BACKEND_NATIVE)
-			continue;
 		if (!tbv_native_control_peer_matches_source(peer, source_xd))
 			continue;
 
@@ -255,18 +237,14 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 	struct tbv_peer *peer;
 	int ret = -ENOENT;
 
-	if ((remote->capabilities & TBV_NATIVE_WIRE_CAP_GPU_DIRECT) ||
-	    !!(remote->capabilities & TBV_NATIVE_WIRE_CAP_DMABUF_VERBS) !=
-	    tbv_dmabuf_verbs_enabled() ||
-	    (tbv_dmabuf_verbs_enabled() && !remote->has_ids))
+	if (!!(remote->capabilities & TBV_NATIVE_WIRE_CAP_DMABUF_VERBS) !=
+	    tbv_dmabuf_verbs_enabled())
 		return -EPROTONOSUPPORT;
 
 	mutex_lock(&state->lock);
 	list_for_each_entry(peer, &state->peers, node) {
 		struct tbv_rail *rail;
 
-		if (peer->backend != TBV_BACKEND_NATIVE)
-			continue;
 		if (!tbv_native_control_peer_matches_source(peer, source_xd))
 			continue;
 		/* A descriptor session cannot accept a restarted remote kernel on
@@ -285,21 +263,13 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 				continue;
 
 			rail->native_negotiated = true;
-			peer->remote_control_ring =
-				!!(remote->capabilities & TBV_NATIVE_WIRE_CAP_CONTROL_RING);
-			peer->remote_push_done =
-				!!(remote->capabilities & TBV_NATIVE_WIRE_CAP_PUSH_DONE);
-			peer->remote_dmabuf_credit =
-				!!(remote->capabilities & TBV_NATIVE_WIRE_CAP_DMABUF_CREDIT);
 			rail->remote_rail_id = remote->rail_id;
 			rail->remote_transmit_path = remote->transmit_path;
 			rail->remote_tx_hop = remote->tx_hop;
 			rail->remote_rx_hop = remote->rx_hop;
-			if (remote->has_ids) {
-				memcpy(peer->remote_host_id, remote->host_id,
-				       sizeof(peer->remote_host_id));
-				peer->remote_host_known = true;
-			}
+			memcpy(peer->remote_host_id, remote->host_id,
+			       sizeof(peer->remote_host_id));
+			peer->remote_host_known = true;
 			tbv_path_set_remote_rx_capacity(&rail->path,
 							remote->rx_ring_size);
 			ret = 0;
@@ -330,8 +300,7 @@ static int tbv_native_control_mark_remote_ready(struct tbv_state *state,
 	struct tbv_peer *peer;
 	int ret = -ENOENT;
 
-	if ((remote->capabilities & TBV_NATIVE_WIRE_CAP_GPU_DIRECT) ||
-	    !!(remote->capabilities & TBV_NATIVE_WIRE_CAP_DMABUF_VERBS) !=
+	if (!!(remote->capabilities & TBV_NATIVE_WIRE_CAP_DMABUF_VERBS) !=
 	    tbv_dmabuf_verbs_enabled())
 		return -EPROTONOSUPPORT;
 
@@ -339,13 +308,10 @@ static int tbv_native_control_mark_remote_ready(struct tbv_state *state,
 	list_for_each_entry(peer, &state->peers, node) {
 		struct tbv_rail *rail;
 
-		if (peer->backend != TBV_BACKEND_NATIVE)
-			continue;
 		if (!tbv_native_control_peer_matches_source(peer, source_xd))
 			continue;
-		if (tbv_dmabuf_verbs_enabled() &&
-		    (!remote->has_ids || (peer->remote_host_known &&
-		     memcmp(peer->remote_host_id, remote->host_id, 16)))) {
+		if (tbv_dmabuf_verbs_enabled() && peer->remote_host_known &&
+		    memcmp(peer->remote_host_id, remote->host_id, 16)) {
 			ret = -ESTALE;
 			goto out;
 		}
@@ -391,8 +357,6 @@ static int tbv_native_control_mark_local_ready_sent(
 	list_for_each_entry(peer, &state->peers, node) {
 		struct tbv_rail *rail;
 
-		if (peer->backend != TBV_BACKEND_NATIVE)
-			continue;
 		if (!tbv_native_control_peer_matches_source(peer, source_xd))
 			continue;
 
@@ -445,18 +409,24 @@ int tbv_native_control_handle_packet(struct tbv_state *state,
 
 	if (!state)
 		return 0;
-	if (tbv_control_handle_setup(state, source_xd, buf, size))
-		return 1;
 	if (tbv_dmabuf_handle_packet(state, source_xd, buf, size))
 		return 1;
 
 	ret = tbv_native_wire_parse_hello(buf, size, &remote, &info);
+	if (ret == -EPROTONOSUPPORT) {
+		pr_err_ratelimited("peer speaks revision %u, this build %u: install the same build on both hosts\n",
+				   info.version, TBV_NATIVE_WIRE_VERSION);
+		return 1;
+	}
 	if (ret)
 		return 0;
-	if ((remote.capabilities & TBV_NATIVE_WIRE_CAP_GPU_DIRECT) ||
-	    !!(remote.capabilities & TBV_NATIVE_WIRE_CAP_DMABUF_VERBS) !=
-	    tbv_dmabuf_verbs_enabled())
+	if (!!(remote.capabilities & TBV_NATIVE_WIRE_CAP_DMABUF_VERBS) !=
+	    tbv_dmabuf_verbs_enabled()) {
+		pr_err_ratelimited("peer dmabuf_verbs=%u does not match local dmabuf_verbs=%u\n",
+				   !!(remote.capabilities & TBV_NATIVE_WIRE_CAP_DMABUF_VERBS),
+				   tbv_dmabuf_verbs_enabled());
 		return 1;
+	}
 
 	/*
 	 * A source-blind handler does not say which link a message came over;
@@ -595,9 +565,6 @@ static int tbv_native_control_exchange_once(struct tbv_state *state,
 	struct tbv_native_wire_info info;
 	int ret;
 
-	if (peer->backend != TBV_BACKEND_NATIVE)
-		return 0;
-
 	if (rail->path.state != TBV_PATH_RING_STARTED)
 		return -EINVAL;
 
@@ -629,6 +596,11 @@ static int tbv_native_control_exchange_once(struct tbv_state *state,
 
 	ret = tbv_native_wire_parse_hello(response, sizeof(response), &remote,
 					 &info);
+	if (ret == -EPROTONOSUPPORT) {
+		pr_err_ratelimited("peer speaks revision %u, this build %u: install the same build on both hosts\n",
+				   info.version, TBV_NATIVE_WIRE_VERSION);
+		goto out_unlock;
+	}
 	if (ret)
 		goto out_unlock;
 	if (info.op != TBV_NATIVE_WIRE_OP_HELLO_ACK) {
@@ -658,9 +630,6 @@ static int tbv_native_control_ready_once(struct tbv_state *state,
 	struct tbv_native_wire_info info;
 	int ret;
 
-	if (peer->backend != TBV_BACKEND_NATIVE)
-		return 0;
-
 	if (rail->path.state != TBV_PATH_TUNNEL_ENABLED)
 		return -EINVAL;
 
@@ -686,6 +655,11 @@ static int tbv_native_control_ready_once(struct tbv_state *state,
 
 	ret = tbv_native_wire_parse_hello(response, sizeof(response), &remote,
 					 &info);
+	if (ret == -EPROTONOSUPPORT) {
+		pr_err_ratelimited("peer speaks revision %u, this build %u: install the same build on both hosts\n",
+				   info.version, TBV_NATIVE_WIRE_VERSION);
+		goto out_unlock;
+	}
 	if (ret)
 		goto out_unlock;
 	if (info.op != TBV_NATIVE_WIRE_OP_READY_ACK ||
@@ -735,9 +709,6 @@ static void tbv_native_control_work(struct work_struct *work)
 	int ret = 0;
 
 	if (!state || !peer || READ_ONCE(rail->native_work_stop))
-		return;
-
-	if (peer->backend != TBV_BACKEND_NATIVE)
 		return;
 
 	if (rail->path.state != TBV_PATH_RING_STARTED &&
@@ -881,9 +852,6 @@ int tbv_native_control_start(struct tbv_state *state)
 {
 	int ret;
 
-	if (!state->cfg.native_enabled)
-		return 0;
-
 #ifdef TB_PROTOCOL_HANDLER_HAS_XDOMAIN
 	state->native_control_source_aware = true;
 	ret = tbv_native_control_xdomain_start(state);
@@ -891,10 +859,8 @@ int tbv_native_control_start(struct tbv_state *state)
 	state->native_control_source_aware = false;
 	ret = tbv_native_control_legacy_start(state);
 #endif
-	if (!ret) {
+	if (!ret)
 		state->native_control_registered = true;
-		state->native_control_ids = true;
-	}
 	return ret;
 }
 
@@ -908,14 +874,12 @@ void tbv_native_control_stop(struct tbv_state *state)
 	if (state) {
 		state->native_control_registered = false;
 		state->native_control_source_aware = false;
-		state->native_control_ids = false;
 	}
 }
 
 const char *tbv_native_control_mode_name(const struct tbv_state *state)
 {
-	if (!state || !state->cfg.native_enabled ||
-	    !state->native_control_registered)
+	if (!state || !state->native_control_registered)
 		return "off";
 
 	return state->native_control_source_aware ? "source_aware" : "legacy";

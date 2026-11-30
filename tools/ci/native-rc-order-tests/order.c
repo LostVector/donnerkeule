@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <assert.h>
+#define lockdep_assert_held(lock) ((void)(lock))
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -80,7 +81,7 @@ int main(void){
  send_init(&a,&q,40,0,8,1);send_init(&b,&q,41,0,8,2);submit(&a);submit(&b);a.completion_status=-1;ack(&a);assert(!q.native_sq_work.pending && !b.posts);list_del(&b.node);b.pending=false;tbv_send_ctx_put(&b);
  /* Distinct QPs retain independent wire progress. */
  struct tbv_qp other;qp_init(&other,&owner);send_init(&a,&q,50,0,8,1);send_init(&b,&other,50,32,8,2);submit(&a);submit(&b);assert(q.active==&a && other.active==&b);ack(&a);ack(&b);
- dmabuf=true;assert(!tbv_native_sq_ordered(&q));dmabuf=false;q.type=0;assert(!tbv_native_sq_ordered(&q));q.type=IB_QPT_RC;q.backend=0;assert(!tbv_native_sq_ordered(&q));
+ dmabuf=true;assert(!tbv_native_sq_ordered(&q));dmabuf=false;q.type=0;assert(!tbv_native_sq_ordered(&q));q.type=IB_QPT_RC;assert(tbv_native_sq_ordered(&q));
  q.backend=TBV_BACKEND_NATIVE;q.type=IB_QPT_RC;q.state=1;
  for(int i=0;i<1000;++i){
   send_init(&a,&q,2*i,0,8,1);send_init(&b,&q,2*i+1,0,8,2);submit(&a);

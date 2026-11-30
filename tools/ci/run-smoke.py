@@ -14,7 +14,10 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[2]
 C_TESTS = {
     "verbs-dmabuf": [],
+    "dmabuf-tx-fsm": [],
     "proto": [],
+    "read-resp": [],
+    "ctrl-txn": [],
     "reliability": ["proto/reliability.c"],
     "identity": ["proto/identity.c"],
     "config": ["proto/config.c", "proto/identity.c"],
@@ -23,9 +26,10 @@ PY_TESTS = {
     name: f"tools/ci/{name}-smoke.py" for name in (
         "source-layout", "provider-patches", "verbs-control-state",
         "verbs-control-lifetime", "verbs-dma-wait", "verbs-post",
-        "verbs-rx-state", "host-credit-peek", "configfs-state", "bench-helpers",
+        "verbs-rx-state", "host-credit-peek", "bench-helpers",
         "profiling", "framework-desktop", "rx-error-recovery", "descriptor-session",
         "dual-strix-doctor", "fault-injection", "build-contract",
+        "native-build-backpressure", "verbs-dmabuf-cancel",
     )
 }
 PY_TESTS.update({

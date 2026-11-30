@@ -11,5 +11,5 @@ with tempfile.TemporaryDirectory() as d:
  subprocess.run([str(d/'retire')],check=True,timeout=30)
 # Both retirement producers must share the tested accounting helper.
 assert 'tbv_send_retire_frames(send, 1, status)' in functions(new,['tbv_send_tx_done'])
-assert 'tbv_send_retire_frames(ctx, unsent, 0)' in functions(new,['tbv_native_send_run_build_job'])
+assert 'tbv_send_retire_frames(ctx, job->nfrags - done, 0)' in functions(new,['tbv_native_send_run_build_job'])
 print('PASS: normal completion and unbuilt-frame paths share tested production helper')

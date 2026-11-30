@@ -222,6 +222,10 @@ int main(int argc, char **argv) {
     assert next(e["args"]["token"] for e in events if e["name"] == "tx_wr") == str(0xfedcba9876543210)
     subprocess.run([sys.executable, str(ROOT / "tools/tbv-profile-report.py"), "--capture", f"test={cap}",
                     "--out", str(temp / "report-clean"), "--require-clean"], check=True)
+    clean_summary = json.loads((temp / "report-clean/summary.json").read_text())
+    tx_wr_total = next(t for t in clean_summary["phase_totals"] if t["phase"] == "tx_wr" and t["direction"] == "tx")
+    assert tx_wr_total["calls"] == 1 and tx_wr_total["total_ns"] == 1000 and tx_wr_total["max_ns"] == 1000
+    assert "## Phase totals" in (temp / "report-clean/report.md").read_text()
     meta["per_cpu_stats"]["cpu0"] = "overrun: 3\ncommit overrun: 0\ndropped events: 0\n"
     (cap / "capture.json").write_text(json.dumps(meta))
     (cap / "kernel.trace").write_text(raw + "\n" + record("dma_watchdog", 999, 999) + "\n" + "tbv_perf: phase=broken")
@@ -301,13 +305,11 @@ static inline int atomic_cmpxchg(int *p, int old, int next) { int value = *p; if
 #define WRITE_ONCE(value, next) ((value) = (next))
 #define pr_debug(...) ((void)0)
 static unsigned wakes, queued, firsts, lasts, batch_marks, clocks;
-static bool enabled, dmabuf_rx_eager = true;
+static bool enabled;
 static struct { int rx_complete_work; } dmabuf_engine;
 #define system_highpri_wq NULL
 #define wake_up_all(p) do { (void)(p); wakes++; } while (0)
 #define queue_work(wq, work) do { (void)(wq); (void)(work); queued++; } while (0)
-static bool tbv_control_enabled(void) { return false; }
-static bool tbv_control_push_enabled(void) { return false; }
 static u64 tbv_perf_clock(void) { if (!enabled) return 0; return ++clocks; }
 static void tbv_perf_mark(const struct tbv_perf_id *id, const char *phase, int status, u32 aux) {
     (void)id; (void)status; (void)aux; if (!enabled) return;
