@@ -99,6 +99,28 @@ profiler traces. The custom hardware harness is not included in this focused
 patch; existing `bench/sweep_perftest.py` supplies independent perftest
 coverage, but does not reproduce this particular idle request/reply test.
 
+## ASMedia lead with an AMD receiver
+
+A separate one-lane host-buffer trial used an ASMedia ASM4242 lead and an
+AMD Strix Halo receiver. Frame traces showed all six request fragments
+completing on the lead while a completed receive descriptor waited on the
+AMD ring. The local receiver profile uses `native_rx_progress=1`,
+`native_rx_recheck_ms=1`, and `native_rx_active_poll_us=0`.
+
+A second trial with serialized RX exposed an independent lead TX stall.
+The last fragment was still posted after hundreds of hardware-ring polls.
+Limit the ASM4242 lead to `native_tx_max_inflight=1` for this host pair.
+Keep that setting on the lead and retain the normal TX depth on the peer.
+The combined profile answered 12,079 of 12,079 model replay requests with
+zero fallbacks and passed 30,000 20 KiB round trips at about 92 µs median
+RTT. RX progress with TX depth 32 reached about 77 µs median RTT on the
+same short test and stalled after 27 replies in model replay.
+
+Keep this setting local to the affected lead. The evidence covers one
+host pair and the fixed replay used a trial build of the upstream driver
+with the same serialized RX mechanism. Wider transfer throughput and
+natural decode speed require separate measurements.
+
 ## Validation and limits
 
 ```sh
